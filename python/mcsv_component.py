@@ -105,6 +105,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
                 sheet.CodeName = 'mcsv_' + core.new_id()
                 runtime.fill_sheet(sheet, core.iter_sheet(core.csv_path(path, config, item), item))
                 mapping[runtime.code_name(sheet)] = copy.deepcopy(item)
+                sheet.IsVisible = item.get('visible', True)
             self.doc.Sheets.removeByName(temporary)
         finally:
             self.doc.unlockControllers()
@@ -150,6 +151,10 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
                 known = session.mapping.get(key) if session else None
                 item = copy.deepcopy(known) if known else core.new_sheet(sheet.Name, default_delimiter)
                 item['name'] = sheet.Name
+                if sheet.IsVisible:
+                    item.pop('visible', None)
+                else:
+                    item['visible'] = False
                 item['delimiter'] = runtime.sheet_delimiter(self.doc, sheet, known, default_delimiter)
                 config['sheets'].append(item)
                 mapping[key] = item
