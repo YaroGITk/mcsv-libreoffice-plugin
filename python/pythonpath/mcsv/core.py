@@ -64,6 +64,8 @@ def normalize(config):
     for old in config["sheets"]:
         entry = new_sheet(old["name"], old["delimiter"])
         entry["encoding"] = old["encoding"]
+        if "visible" in old:
+            entry["visible"] = old["visible"]
         base = filename(old["name"])
         candidate, index = base, 2
         while filename_key(candidate) in used:
@@ -98,6 +100,8 @@ def validate(data):
         if not isinstance(item, dict):
             raise FormatError("Некорректное описание листа.")
         name = validate_name(item.get("name"))
+        if type(item.get("visible", True)) is not bool:
+            raise FormatError("Признак видимости листа должен быть логическим значением.")
         validate_delimiter(item.get("delimiter"))
         try:
             codecs.lookup(item["encoding"])
@@ -116,6 +120,8 @@ def validate(data):
             raise FormatError("Повторяющееся имя листа или CSV.")
         names.add(filename_key(name))
         files.add(filename_key(file))
+    if not any(item.get("visible", True) for item in data["sheets"]):
+        raise FormatError("Хотя бы один лист должен быть видимым.")
     return data
 
 
@@ -510,7 +516,7 @@ def stage_snapshot(path, config, rows_by_sheet, expected=None):
                 stage / item["file"], "w", encoding=item["encoding"], newline=""
             ) as f:
                 writer = csv.writer(
-                    f, delimiter=item["delimiter"], quotechar='"', lineterminator="\n"
+                    f, delimiter=item["delimiter"], quotechar='"', lineterminator="\r\n"
                 )
                 writer.writerows(rows)
                 f.flush()

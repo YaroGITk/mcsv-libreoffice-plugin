@@ -164,7 +164,7 @@ def csv_bytes(rows, item):
         buf,
         delimiter=validate_delimiter(item["delimiter"]),
         quotechar='"',
-        lineterminator="\n",
+        lineterminator="\r\n",
         quoting=csv.QUOTE_MINIMAL,
     )
     writer.writerows(rows)

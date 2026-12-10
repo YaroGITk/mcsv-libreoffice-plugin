@@ -48,7 +48,6 @@ __MACOSX/
 
 # Готовые сборки и журналы
 dist/
-tests/
 examples/
 *.oxt
 *.log
