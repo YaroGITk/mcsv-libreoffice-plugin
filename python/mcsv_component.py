@@ -87,7 +87,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         baseline = core.fingerprint(path, config)
         for item in config['sheets']:
             if baseline.get('csv:' + item['file']) is None:
-                raise core.FormatError('Отсутствует CSV листа «' + item['name'] + '». Перенесите папку набора целиком или восстановите резервную копию.')
+                raise core.FormatError('Отсутствует CSV листа «' + item['name'] + '». Перенесите папку набора целиком.')
 
         self.doc.lockControllers()
         try:
@@ -120,14 +120,12 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
     def save(self, path, args):
         session = runtime.get_session(self.doc)
         is_copy = session is None or session.path != path
-        config = copy.deepcopy(session.config) if session and session.config else core.new_config()
-        if is_copy: config['data_directory'] = Path(path).name
+        config = core.new_config()
         mapping = {}
         rows = []
         headless = args.get('Hidden', False) or runtime.hidden(self.doc)
         filter_data = runtime.properties(args.get('FilterData', ()))
-        default_delimiter = runtime.document_default(self.doc, config)
-        config['sheets'] = []
+        default_delimiter = runtime.document_default(self.doc, session.config if session and session.config else config)
         if 'DefaultDelimiter' in filter_data:
             default_delimiter = runtime.delimiter_value(filter_data['DefaultDelimiter'])
         if session is None and not headless:
@@ -140,7 +138,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         snapshot = None
         try:
             used_keys = set()
-            for sheet in runtime.sheets(self.doc):
+            for sheet in runtime.visible_sheets(self.doc, is_copy):
                 if self.cancelled:
                     return False
                 key = runtime.code_name(sheet)
@@ -149,16 +147,15 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
                     key = runtime.code_name(sheet)
                 used_keys.add(key)
                 known = session.mapping.get(key) if session else None
-                item = copy.deepcopy(known) if known else core.new_sheet(sheet.Name, default_delimiter)
-                item['name'] = sheet.Name
-                if sheet.IsVisible:
-                    item.pop('visible', None)
-                else:
-                    item['visible'] = False
-                item['delimiter'] = runtime.sheet_delimiter(self.doc, sheet, known, default_delimiter)
+                delimiter = runtime.sheet_delimiter(self.doc, sheet, known, default_delimiter)
+                item = core.new_sheet(sheet.Name, delimiter)
+                if known:
+                    item['encoding'] = known['encoding']
                 config['sheets'].append(item)
                 mapping[key] = item
-                rows.append(runtime.sheet_rows(sheet))
+                rows.append(runtime.sheet_rows(sheet, is_copy))
+            if not rows:
+                raise core.FormatError('В документе нет видимых листов для экспорта.')
             if session and not is_copy:
                 core.check_unchanged(path, session.baseline, session.config)
             relocation = None

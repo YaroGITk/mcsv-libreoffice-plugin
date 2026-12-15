@@ -21,4 +21,4 @@ jobs:
         env:
           MCSV_SOFFICE: /usr/lib/libreoffice/program/soffice
           SAL_USE_VCLPLUGIN: svp
-        run: python3 -m unittest discover -s tests -v
+        run: /usr/bin/python3 -m unittest discover -s tests -v
