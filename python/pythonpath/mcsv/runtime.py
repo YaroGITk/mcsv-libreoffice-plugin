@@ -1,5 +1,6 @@
 import copy
-import itertools
+from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
 import logging
 import os
 import tempfile
@@ -11,16 +12,18 @@ from com.sun.star.awt import XCallback
 from com.sun.star.document import XDocumentEventListener
 from com.sun.star.util import XModifyListener
 
-from . import core, ui
+from . import cells, core, ui
+
+FILTER = "MCSV Workspace"
 
 
 LOG = logging.getLogger("mcsv")
 if not LOG.handlers:
     try:
         suffix = str(os.getuid()) if hasattr(os, "getuid") else "user"
-        handler = logging.FileHandler(
+        handler = RotatingFileHandler(
             str(Path(tempfile.gettempdir()) / ("mcsv-" + suffix + ".log")),
-            encoding="utf-8",
+            encoding="utf-8", maxBytes=256 * 1024, backupCount=1, delay=True,
         )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     except OSError:
@@ -43,22 +46,13 @@ def local_path(url):
     return str(Path(uno.fileUrlToSystemPath(url)).absolute())
 
 
-def require_copy(is_copy):
-    if not is_copy:
-        raise core.FormatError(
-            "В документе есть скрытые листы, строки или столбцы. "
-            "Покажите их для сохранения всех данных или используйте «Сохранить как…» "
-            "под новым именем для экспорта видимой части."
-        )
-
-
 def visible_sheets(doc, is_copy):
     for index in range(doc.Sheets.Count):
         sheet = doc.Sheets.getByIndex(index)
         if sheet.IsVisible:
             yield sheet
         else:
-            require_copy(is_copy)
+            cells.require_copy(is_copy)
 
 
 def code_name(sheet):
@@ -67,49 +61,6 @@ def code_name(sheet):
         value = "mcsv_" + core.new_id()
         sheet.CodeName = value
     return value
-
-
-def sheet_rows(sheet, is_copy):
-    ranges = sheet.queryContentCells(1 | 2 | 4 | 16)
-    addresses = ranges.getRangeAddresses()
-    if not addresses:
-        return
-    last_row = max(a.EndRow for a in addresses)
-    last_col = max(a.EndColumn for a in addresses)
-    used = sheet.getCellRangeByPosition(0, 0, last_col, last_row)
-    visible = used.queryVisibleCells().getRangeAddresses()
-    bands = sorted(
-        (area.StartRow, area.EndRow, area.StartColumn, area.EndColumn)
-        for area in visible
-    )
-    if bands != [(0, last_row, 0, last_col)]:
-        require_copy(is_copy)
-    for (first_row, end_row), blocks in itertools.groupby(bands, key=lambda band: band[:2]):
-        columns = [column for _, _, left, right in blocks for column in range(left, right + 1)]
-        for row in range(first_row, end_row + 1):
-            yield [sheet.getCellByPosition(column, row).String for column in columns]
-
-
-def fill_sheet(sheet, rows):
-    source = iter(rows)
-    start = 0
-    while True:
-        chunk = list(itertools.islice(source, 1000))
-        if not chunk:
-            break
-        width = max((len(row) for row in chunk), default=0)
-        if start + len(chunk) > sheet.Rows.Count or width > sheet.Columns.Count:
-            raise core.FormatError(
-                "CSV превышает допустимое число строк или столбцов Calc."
-            )
-        if width:
-            rectangular = tuple(
-                tuple(row) + ("",) * (width - len(row)) for row in chunk
-            )
-            sheet.getCellRangeByPosition(
-                0, start, width - 1, start + len(chunk) - 1
-            ).setDataArray(rectangular)
-        start += len(chunk)
 
 
 DEFAULT_PROPERTY = "MCSV: разделитель новых листов"
@@ -126,23 +77,17 @@ def read_property(doc, name, default):
     return default
 
 
-def delimiter_value(value):
-    return core.validate_delimiter("\t" if value in ("TAB", "\\t") else value)
-
-
 def document_default(doc, config):
-    return delimiter_value(
+    return core.delimiter_value(
         read_property(doc, DEFAULT_PROPERTY, core.default_delimiter(config))
     )
 
 
 def sheet_delimiter(doc, sheet, known, default):
-    previous_name = known["name"] if known else sheet.Name
-    previous_value = known["delimiter"] if known else default
     if known is None:
-        return delimiter_value(default)
-    return delimiter_value(
-        read_property(doc, SHEET_PROPERTY + previous_name, previous_value)
+        return core.delimiter_value(default)
+    return core.delimiter_value(
+        read_property(doc, SHEET_PROPERTY + known["name"], known["delimiter"])
     )
 
 
@@ -185,8 +130,18 @@ def hidden(doc):
     return bool(properties(doc.getArgs()).get("Hidden", False))
 
 
+@dataclass
+class PendingSave:
+    snapshot: core.Snapshot
+    mapping: dict
+    widths: dict
+    relocation: object
+    reload: bool
+    event: object
+
+
 class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback):
-    def __init__(self, ctx, doc, path=None, config=None, mapping=None):
+    def __init__(self, ctx, doc, path=None, config=None, mapping=None, baseline=None, widths=None):
         self.ctx, self.doc = ctx, doc
         self.path, self.config = path, config
         self.mapping = mapping or {}
@@ -194,24 +149,28 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         self.queued = False
         self.disposed = False
         self.pending = None
-        self.pending_snapshot = None
-        self.pending_relocation = None
-        self.pending_reload = False
+        self.save_event = None
+        self.relocation = None
         self.reload_required = False
         self.relocate_to = None
-        self.baseline = core.fingerprint(path, config) if path and config else None
+        self.widths = widths or {}
+        self.baseline = baseline
         self.async_service = ui.service(ctx, "com.sun.star.awt.AsyncCallback")
-        SESSIONS.append(self)
         doc.addModifyListener(self)
-        doc.addDocumentEventListener(self)
+        try:
+            doc.addDocumentEventListener(self)
+        except Exception:
+            doc.removeModifyListener(self)
+            raise
+        SESSIONS.append(self)
 
     def active(self):
         if self.disposed or self.path is None or self.config is None:
             return False
         try:
-            return local_path(
-                self.doc.URL
-            ) == self.path and self.doc.URL.lower().endswith(".mcsv")
+            return self.doc.URL.lower().endswith(".mcsv") and core.same_path(
+                local_path(self.doc.URL), self.path
+            )
         except Exception:
             return False
 
@@ -231,18 +190,24 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         if (
             self.disposed
             or self.busy
+            or self.pending is not None
             or not self.active()
             or not (self.relocate_to or self.reload_required)
         ):
             return
         self.busy = True
         try:
+            if self.doc.isModified():
+                LOG.info("Post-save actions deferred until the next save")
+                return
             if self.relocate_to:
                 self.relocate_bundle()
             if self.reload_required:
                 self.reload_saved_document()
         except Exception as exc:
             LOG.exception("Post-save relocation or reload failed")
+            if hidden(self.doc):
+                return
             ui.message(
                 self.ctx,
                 "Данные сохранены, но завершить перенос или переоткрытие не удалось.\n"
@@ -277,129 +242,102 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
     def relocate_bundle(self):
         target = Path(self.relocate_to)
         source = Path(self.path)
-        self.relocate_to = None
         if target.exists():
-            raise core.FormatError(
-                "Папка назначения уже содержит конфигурацию: " + str(target)
-            )
-        saved_bytes = source.read_bytes()
+            raise core.FormatError("Папка назначения уже содержит конфигурацию: " + str(target))
+        if self.doc.isModified():
+            return
         source_config = copy.deepcopy(self.config)
         source_baseline = self.baseline
+        if source_config["version"] != 2:
+            raise core.FormatError("Сохраните старый набор под новым именем.")
         core.check_unchanged(source, source_baseline, source_config)
-        target.parent.mkdir(parents=True, exist_ok=True)
 
         def prop(name, value):
             p = uno.createUnoStruct("com.sun.star.beans.PropertyValue")
             p.Name, p.Value = name, value
             return p
 
-        self.doc.storeAsURL(
-            uno.systemPathToFileUrl(str(target)),
-            (
-                prop("FilterName", "MCSV Workspace"),
-                prop("Overwrite", False),
-                prop("FilterData", (prop("BundleRelocation", True),)),
-            ),
-        )
-        if local_path(self.doc.URL) != str(target) or not target.is_file():
-            raise core.FormatError(
-                "Не удалось переключить документ на папку набора. Исходный файл сохранён."
-            )
-        source_root = core.data_root(source, source_config)
-        source_lock = core.SaveLock(
-            source_root.parent / ".locks" / (source_root.name + ".lock")
-        )
+        # The nested filter must copy the confirmed CSV bytes, never read live cells.
+        self.relocation = (target, (source, source_config, source_baseline))
         try:
-            core.check_unchanged(source, source_baseline, source_config)
-            core.check_data_aliases(source, source_root, source_config)
-            target_config = core.read_manifest(target)
-            target_root = core.data_root(target, target_config)
-            target_lock = core.SaveLock(
-                target_root.parent / ".locks" / (target_root.name + ".lock")
+            self.doc.storeAsURL(
+                uno.systemPathToFileUrl(str(target)),
+                (prop("FilterName", FILTER), prop("Overwrite", False),
+                 prop("FilterData", (prop("BundleRelocation", True),))),
             )
-            try:
-                core.check_unchanged(target, self.baseline, target_config)
-                core.check_unchanged(source, source_baseline, source_config)
-                if source.read_bytes() != saved_bytes:
-                    raise core.ConflictError(
-                        "Исходная конфигурация изменилась; она не удалена."
-                    )
-                if source_config["version"] != 2:
-                    raise core.FormatError(
-                        "Старый исходный набор оставлен без удаления."
-                    )
-                source.unlink()
-                for item in source_config["sheets"]:
-                    (source_root / item["file"]).unlink()
-                source_root.rmdir()
-                core.remove_empty_service_dirs(source.parent)
-            finally:
-                target_lock.release()
         finally:
-            source_lock.release()
-        LOG.info("MCSV document relocated into its bundle folder")
+            self.relocation = None
+        if (not target.is_file() or not core.same_path(local_path(self.doc.URL), target)
+                or not core.same_path(self.path, target) or self.doc.isModified()):
+            raise core.FormatError("Не удалось подтвердить перенос. Исходный файл сохранён.")
+        self.relocate_to = None
+        core.complete_relocation(source, source_config, source_baseline, target, self.baseline)
+
+    def _committed(self, operation):
+        snapshot = operation.snapshot
+        snapshot.finish()
+        if not self.doc.URL or not core.same_path(local_path(self.doc.URL), snapshot.path):
+            return  # storeToURL exports a copy, leaving the source session untouched.
+        self.path, self.config = str(snapshot.path), snapshot.data
+        self.mapping, self.widths = operation.mapping, operation.widths
+        self.baseline = snapshot.saved_baseline
+        try:
+            sync_properties(self.doc, self.config)
+        except Exception:
+            LOG.exception("Could not update CSV settings")
+        if operation.reload or self.relocation:
+            self.relocate_to = operation.relocation
+        self.reload_required = self.reload_required or operation.reload
+        if (self.relocate_to or self.reload_required) and not self.busy and not self.queued:
+            self.queued = True
+            self.async_service.addCallback(self, None)
 
     def documentEventOccured(self, event):
-        if (
-            event.EventName in ("OnSaveDone", "OnSaveAsDone", "OnSaveToDone")
-            and self.pending
-        ):
-            path, config, mapping = self.pending
-            try:
-                if self.pending_snapshot:
-                    self.pending_snapshot.finish()
-                if local_path(self.doc.URL) == path:
-                    self.path, self.config = path, config
-                    self.mapping = mapping
-                    self.baseline = (
-                        self.pending_snapshot.saved_baseline
-                        if self.pending_snapshot
-                        else core.fingerprint(path, config)
-                    )
-                    try:
-                        sync_properties(self.doc, config)
-                    except Exception:
-                        LOG.exception(
-                            "Could not update CSV settings in document properties"
-                        )
-                    self.relocate_to = self.pending_relocation
-                    self.reload_required = self.reload_required or self.pending_reload
-                    if (
-                        (self.relocate_to or self.reload_required)
-                        and not self.busy
-                        and not self.queued
-                    ):
-                        self.queued = True
-                        self.async_service.addCallback(self, None)
-            except Exception:
-                LOG.exception("Applying saved state failed")
-            self.pending = None
-            self.pending_snapshot = None
-            self.pending_relocation = None
-            self.pending_reload = False
-        elif event.EventName in ("OnSaveFailed", "OnSaveAsFailed", "OnSaveToFailed"):
-            if self.pending_snapshot:
-                self.pending_snapshot.abort()
-            self.pending = None
-            self.pending_snapshot = None
-            self.pending_relocation = None
-            self.pending_reload = False
-        elif event.EventName in ("OnLoadFinished", "OnViewCreated"):
+        if self.disposed or getattr(event, "Source", self.doc) != self.doc:
+            return
+        name = event.EventName
+        if name in ("OnLoadFinished", "OnViewCreated"):
             self.modified(event)
+            return
+        if name in ("OnSave", "OnSaveAs", "OnSaveTo"):
+            if self.pending is None:
+                self.save_event = name
+            return
+        if name not in ("OnSaveDone", "OnSaveAsDone", "OnSaveToDone",
+                        "OnSaveFailed", "OnSaveAsFailed", "OnSaveToFailed"):
+            return
+        operation = self.pending
+        if operation is None:
+            self.save_event = None
+            return
+        if operation.event and name not in (operation.event + "Done", operation.event + "Failed"):
+            return
+        self.save_event = None
+        try:
+            if name.endswith("Done"):
+                self._committed(operation)
+            else:
+                operation.snapshot.abort()
+        except Exception as exc:
+            LOG.exception("Could not finalize MCSV operation")
+            if not hidden(self.doc):
+                ui.message(self.ctx, "Не удалось подтвердить сохранение. Проверьте набор.\n"
+                           + str(exc), self.parent())
+        finally:
+            self.pending = None
 
     def disposing(self, event):
-        if self.pending_snapshot:
-            self.pending_snapshot.release()
+        self.disposed = True
+        if self.pending:
             try:
-                core.recover(self.pending_snapshot.path)
+                # abort also recognizes a manifest already committed by LibreOffice.
+                self.pending.snapshot.abort()
             except Exception:
                 LOG.exception("Deferred save recovery failed")
-        self.pending = None
-        self.pending_snapshot = None
-        self.pending_relocation = None
-        self.pending_reload = False
-        self.reload_required = False
-        self.disposed = True
+            finally:
+                self.pending = None
         if self in SESSIONS:
             SESSIONS.remove(self)
         self.doc = None
+        self.mapping.clear()
+        self.widths.clear()

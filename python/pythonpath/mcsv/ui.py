@@ -151,9 +151,7 @@ def workspace_settings(ctx, delimiter=";", parent=None):
         while dialog.execute() == 1:
             try:
                 value = dialog.getControl("delimiter").getText()
-                return core.validate_delimiter(
-                    "\t" if value in ("TAB", "\\t") else value
-                )
+                return core.delimiter_value(value)
             except core.FormatError as exc:
                 message(ctx, exc, dialog.getPeer())
         return None

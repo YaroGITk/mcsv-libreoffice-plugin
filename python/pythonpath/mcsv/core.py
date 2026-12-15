@@ -143,6 +143,10 @@ def encode(data):
     return raw
 
 
+def delimiter_value(value):
+    return validate_delimiter("\t" if value in ("TAB", "\\t") else value)
+
+
 def default_delimiter(config):
     value = config.get("default_delimiter")
     if value is None:
@@ -693,3 +697,32 @@ def remove_empty_service_dirs(parent):
             path.rmdir()
         except OSError:
             pass
+
+
+def complete_relocation(source, config, baseline, target, target_baseline):
+    """Only retire the first export after both manifests and all CSV bytes match."""
+    source_root = data_root(source, config)
+    source_lock = lock_for(source_root)
+    try:
+        target_config = read_manifest(target)
+        if not target_config or config["version"] != 2 or target_config["version"] != 2:
+            raise ConflictError("Не подтверждён формат перенесённого набора.")
+        target_root = data_root(target, target_config)
+        if same_path(source_root, target_root):
+            raise ConflictError("Каталоги исходного набора и копии совпадают.")
+        target_lock = lock_for(target_root)
+        try:
+            check_data_aliases(source, source_root)
+            check_unchanged(target, target_baseline, target_config)
+            check_unchanged(source, baseline, config)
+            if (config["sheets"] != target_config["sheets"]
+                    or default_delimiter(config) != default_delimiter(target_config)
+                    or any(target_baseline.get(k) != v for k, v in baseline.items() if k != "manifest")):
+                raise ConflictError("Данные копии отличаются. Исходный набор сохранён.")
+            Path(source).unlink()
+            _discard(source_root, config)
+        finally:
+            target_lock.release()
+    finally:
+        source_lock.release()
+    remove_empty_service_dirs(Path(source).parent)

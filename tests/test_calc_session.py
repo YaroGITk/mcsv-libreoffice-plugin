@@ -184,3 +184,48 @@ class CalcSessionTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertFalse((self.folder / ".mcsv").exists())
         private.close(True)
+
+
+    def test_merged_values_not_disclosed_even_with_hidden_anchor(self):
+        doc = self.new_book("PUBLIC")
+        sheet = doc.Sheets.getByIndex(0)
+        cells = sheet.getCellRangeByPosition(0, 0, 1, 1)
+        cells.setDataArray((("PUBLIC", "SECRET"), ("SECRET", "SECRET")))
+        cells.merge(True)
+        folder = self.folder / "merged"
+        folder.mkdir()
+        manifest = folder / "merged.mcsv"
+        doc.storeToURL(manifest.as_uri(), self.options)
+        self.assert_export(manifest, {"Shared": [["PUBLIC", ""], ["", ""]]})
+        sheet.Columns.getByIndex(0).IsVisible = False
+        other = folder / "partial.mcsv"
+        doc.storeToURL(other.as_uri(), self.options)
+        self.assert_export(other, {"Shared": [[""], [""]]})
+        doc.close(True)
+
+    def test_old_cp1251_and_ragged_rows_survive_in_place_save(self):
+        uid, sid = uuid.uuid4().hex, uuid.uuid4().hex
+        folder = self.folder / "legacy"
+        folder.mkdir()
+        path = folder / "legacy.mcsv"
+        original = folder / ".mcsv" / uid / uuid.uuid4().hex / (sid + ".csv")
+        original.parent.mkdir(parents=True)
+        original.write_bytes("Иван,001,\r\nстрока\r\n,,\r\n".encode("cp1251"))
+        entry = dict(id=sid, name="Оценки", encoding="cp1251", delimiter=",",
+                     file=original.relative_to(folder).as_posix())
+        path.write_text(json.dumps(dict(id=uid, version=1, format="mcsv", sheets=[entry])),
+                        encoding="utf-8")
+        doc = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
+        self.assertIsNotNone(doc)
+        sheet = doc.Sheets.getByName("Оценки")
+        self.assertEqual(sheet.getCellByPosition(1, 0).String, "001")
+        sheet.getCellByPosition(0, 0).String = "Пётр"
+        doc.store()
+        doc.close(True)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 2)
+        updated = folder / ".mcsv" / data["data_directory"] / data["sheets"][0]["file"]
+        self.assertEqual(updated.read_bytes(), "Пётр,001,\r\nстрока\r\n,,\r\n".encode("cp1251"))
+        reopened = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
+        self.assertEqual(reopened.Sheets.getByName("Оценки").getCellByPosition(0, 0).String, "Пётр")
+        reopened.close(True)
