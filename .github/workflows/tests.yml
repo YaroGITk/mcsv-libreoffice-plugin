@@ -1,12 +1,32 @@
 name: MCSV tests
 
-on: [pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main, 'fix/mcsv-*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  unit:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python build.py
+      - run: python -m pip install coverage
+      - run: python -m coverage run --branch --source=python,python/pythonpath/mcsv -m unittest discover -s tests -v
+      - run: python -m coverage report -m
+
+  calc:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
