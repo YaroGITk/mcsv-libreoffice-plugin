@@ -78,16 +78,12 @@ def sheet_rows(sheet, is_copy):
     last_col = max(a.EndColumn for a in addresses)
     used = sheet.getCellRangeByPosition(0, 0, last_col, last_row)
     visible = used.queryVisibleCells().getRangeAddresses()
-    cell_count = sum(
-        (area.EndRow - area.StartRow + 1) * (area.EndColumn - area.StartColumn + 1)
-        for area in visible
-    )
-    if cell_count != (last_row + 1) * (last_col + 1):
-        require_copy(is_copy)
     bands = sorted(
         (area.StartRow, area.EndRow, area.StartColumn, area.EndColumn)
         for area in visible
     )
+    if bands != [(0, last_row, 0, last_col)]:
+        require_copy(is_copy)
     for (first_row, end_row), blocks in itertools.groupby(bands, key=lambda band: band[:2]):
         columns = [column for _, _, left, right in blocks for column in range(left, right + 1)]
         for row in range(first_row, end_row + 1):

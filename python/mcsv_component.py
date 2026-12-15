@@ -125,7 +125,8 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         rows = []
         headless = args.get('Hidden', False) or runtime.hidden(self.doc)
         filter_data = runtime.properties(args.get('FilterData', ()))
-        default_delimiter = runtime.document_default(self.doc, session.config if session and session.config else config)
+        settings = session.config if session and session.config else config
+        default_delimiter = runtime.document_default(self.doc, settings)
         if 'DefaultDelimiter' in filter_data:
             default_delimiter = runtime.delimiter_value(filter_data['DefaultDelimiter'])
         if session is None and not headless:

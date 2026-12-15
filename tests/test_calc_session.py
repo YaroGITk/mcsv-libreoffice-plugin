@@ -83,6 +83,41 @@ class CalcSessionTests(unittest.TestCase):
             if path.is_file() and not path.name.startswith(".~lock"):
                 self.assertNotIn(b"SECRET", path.read_bytes())
 
+    def test_hidden_data_requires_a_new_destination(self):
+        from com.sun.star.io import IOException
+
+        original = self.new_book("Keep")
+        original.Sheets.getByIndex(0).getCellByPosition(1, 0).String = "Hidden column"
+        original.Sheets.insertNewByName("Draft", 1)
+        original.Sheets.getByName("Draft").getCellByPosition(0, 0).String = "Hidden sheet"
+        folder = self.folder / "original"
+        folder.mkdir()
+        manifest = folder / "original.mcsv"
+        original.storeToURL(manifest.as_uri(), self.options)
+        original.close(True)
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        saved["sheets"][1]["visible"] = False
+        manifest.write_text(json.dumps(saved), encoding="utf-8")
+        doc = self.desktop.loadComponentFromURL(manifest.as_uri(), "_blank", 0, self.hidden)
+        self.assertFalse(doc.Sheets.getByName("Draft").IsVisible)
+        sheet = doc.Sheets.getByName("Shared")
+        sheet.getCellByPosition(0, 0).String = "Changed"
+        with self.assertRaises(IOException):
+            doc.store()
+        doc.Sheets.getByName("Draft").IsVisible = True
+        sheet.Columns.getByIndex(1).IsVisible = False
+        with self.assertRaises(IOException):
+            doc.store()
+        doc.Sheets.getByName("Draft").IsVisible = False
+        copy_folder = self.folder / "visible"
+        copy_folder.mkdir()
+        copy = copy_folder / "visible.mcsv"
+        doc.storeToURL(copy.as_uri(), self.options)
+        self.assert_export(copy, {"Shared": [["Changed"]]})
+        doc.close(True)
+        self.assert_export(manifest, {"Shared": [["Keep", "Hidden column"]], "Draft": [["Hidden sheet"]]})
+        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8")), saved)
+
     def test_two_open_documents_in_one_process(self):
         import uno
 
@@ -116,11 +151,16 @@ class CalcSessionTests(unittest.TestCase):
         table.Rows.getByIndex(3).IsVisible = False
         for column in (0, 1, 3):
             table.Columns.getByIndex(column).IsVisible = False
+        public.Sheets.insertNewByName("Empty", 3)
+        empty = public.Sheets.getByName("Empty")
+        empty.getCellByPosition(0, 0).String = "SECRET"
+        empty.Rows.getByIndex(0).IsVisible = False
 
         private_rows = {"Shared": [["Private value"]], "Other": [["Private only"]]}
         public_rows = {
             "Shared": [["Public value"]],
             "Table": [["Group", "Value"], ["Keep", "First"], ["Keep", "Last"]],
+            "Empty": [],
         }
         for name, doc, expected in (
             ("private", private, private_rows),
