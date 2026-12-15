@@ -40,10 +40,10 @@ class StorageTests(unittest.TestCase):
         with patch.object(Path, "unlink", interrupt), self.assertRaises(OSError):
             s.abort()
         self.assertTrue(s.journal.exists())
-        self.assertEqual(self.csv.read_text().strip(), "original")
+        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
         core.recover(self.p)
         core.recover(self.p)
-        self.assertEqual(self.csv.read_text().strip(), "original")
+        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
         self.assertFalse(s.journal.exists())
 
     def test_missing_or_corrupt_new_csv_keeps_last_complete_version(self):
@@ -58,7 +58,7 @@ class StorageTests(unittest.TestCase):
                 self.csv.write_bytes(content)
             with self.assertRaises(core.ConflictError):
                 core.recover(self.p)
-            self.assertEqual((s.old / self.csv.name).read_text().strip(), "original")
+            self.assertEqual((s.old / self.csv.name).read_text(encoding="utf-8").strip(), "original")
             self.assertTrue(s.journal.exists())
 
     def test_interrupted_prepare_and_noop(self):
@@ -68,7 +68,7 @@ class StorageTests(unittest.TestCase):
             core.recover(self.p)
             self.assertFalse(s.stage.exists())
             self.assertFalse(s.journal.exists())
-            self.assertEqual(self.csv.read_text().strip(), "original")
+            self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
 
     def test_read_only_will_not_recover_or_initialize(self):
         s = self.prepare()
@@ -77,9 +77,9 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(core.ConflictError):
             core.read_manifest(self.p, read_only=True)
         self.assertTrue(s.journal.exists())
-        self.assertEqual(self.csv.read_text().strip(), "edited")
+        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "edited")
         self.assertEqual(core.read_manifest(self.p), self.d)
-        self.assertEqual(self.csv.read_text().strip(), "original")
+        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
 
     def test_recovery_at_each_rename(self):
         replace = os.replace
@@ -100,7 +100,7 @@ class StorageTests(unittest.TestCase):
             s.release()
             core.recover(self.p)
             core.recover(self.p)
-            self.assertEqual(self.csv.read_text().strip(), "original")
+            self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
             self.assertFalse(s.old.exists())
             self.assertFalse(s.stage.exists())
 
@@ -108,10 +108,10 @@ class StorageTests(unittest.TestCase):
         s = self.prepare()
         s.install()
         s.release()
-        info = json.loads(s.journal.read_text())
-        s.journal.write_text(json.dumps({key: info[key] for key in ("stage", "old", "data", "previous")}))
+        info = json.loads(s.journal.read_text(encoding="utf-8"))
+        s.journal.write_text(json.dumps({key: info[key] for key in ("stage", "old", "data", "previous")}), encoding="utf-8")
         core.recover(self.p)
-        self.assertEqual(self.csv.read_text().strip(), "original")
+        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
 
     def test_foreign_file_in_staged_directory_never_deleted(self):
         s = self.prepare()
@@ -120,7 +120,7 @@ class StorageTests(unittest.TestCase):
         other.write_text("keep")
         with self.assertRaises(core.ConflictError):
             core.recover(self.p)
-        self.assertEqual(other.read_text(), "keep")
+        self.assertEqual(other.read_text(encoding="utf-8"), "keep")
 
     def test_external_edit_after_expected_check_not_adopted(self):
         expected = core.fingerprint(self.p)
@@ -136,7 +136,7 @@ class StorageTests(unittest.TestCase):
 
         with patch.object(core, "check_unchanged", edit), self.assertRaises(core.ConflictError):
             core.save_workspace(self.p, self.d, [[["mine"]]], expected)
-        self.assertEqual(self.csv.read_text(), "external")
+        self.assertEqual(self.csv.read_text(encoding="utf-8"), "external")
 
     def test_lock_is_shared_across_temporary_directories(self):
         lock = self.folder / ".mcsv" / ".locks" / "book.lock"
@@ -171,7 +171,7 @@ class StorageTests(unittest.TestCase):
                 alias.write_text("{")
             with self.assertRaises(core.ConflictError):
                 core.save_workspace(self.p, self.d, [[["mine"]]])
-            self.assertEqual(self.csv.read_text().strip(), "original")
+            self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
 
     def legacy(self):
         path = self.folder / "v1.mcsv"
@@ -194,7 +194,7 @@ class StorageTests(unittest.TestCase):
         upgraded = core.save_workspace(path, config, rows)
         self.assertEqual(upgraded["version"], 2)
         self.assertEqual(core.read_workspace(path)[1], rows)
-        self.assertEqual(extra.read_text(), "keep")
+        self.assertEqual(extra.read_text(encoding="utf-8"), "keep")
 
     def test_shared_v1_uppercase(self):
         path, old = self.legacy()
@@ -221,7 +221,7 @@ class StorageTests(unittest.TestCase):
         with patch.object(core, "MAX_FIELD_CHARS", 10):
             with self.assertRaises(core.FormatError):
                 core.save_workspace(self.p, self.d, [[["x" * 11]]])
-        self.assertEqual(self.csv.read_text().strip(), "original")
+        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
 
     def test_linear_validation(self):
         cfg = core.new_config()

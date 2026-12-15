@@ -184,6 +184,8 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
 
     def save(self, path, args):
         session = runtime.get_session(self.doc)
+        if session and session.pending:
+            session.confirm_previous_export()
         if session and (session.pending or (session.busy and not session.relocation)):
             raise core.ConflictError('Предыдущее сохранение ещё не завершено.')
         previous_busy = session.busy if session else False

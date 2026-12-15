@@ -100,6 +100,20 @@ class SessionTests(unittest.TestCase):
                 message.assert_not_called()
             self.assertIsNone(session.pending)
 
+    def test_confirm_untitled_export_before_next_operation(self):
+        self.doc.URL = ""
+        session = self.session()
+        snapshot = core.stage_snapshot(self.path, self.config, [[["updated"]]])
+        snapshot.install()
+        session.pending = runtime.PendingSave(snapshot, {}, {}, None, True, None)
+        session.confirm_previous_export()
+        self.assertIsNotNone(session.pending)
+        core.atomic_write(self.path, core.encode(snapshot.data))
+        self.event(session, "OnSaveTo")
+        self.assertIsNone(session.pending)
+        self.assertFalse(snapshot.journal.exists())
+        self.assertEqual(core.read_workspace(self.path)[1], [[["updated"]]])
+
     def test_dispose_before_done(self):
         session = self.session()
         snapshot = core.stage_snapshot(self.path, self.config, [[["edited"]]])

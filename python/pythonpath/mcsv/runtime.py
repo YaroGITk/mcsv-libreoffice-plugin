@@ -292,14 +292,30 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             self.queued = True
             self.async_service.addCallback(self, None)
 
+    def confirm_previous_export(self):
+        """Some Calc versions omit OnSaveToDone for an untitled document."""
+        operation = self.pending
+        if operation is None or self.busy:
+            return
+        snapshot = operation.snapshot
+        if (operation.event in (None, "OnSaveTo") and operation.reload
+                and (not self.doc.URL or not core.same_path(local_path(self.doc.URL), snapshot.path))
+                and core.peek_manifest(snapshot.path) == snapshot.data):
+            try:
+                snapshot.finish()
+            finally:
+                self.pending = None
+
     def documentEventOccured(self, event):
-        if self.disposed or getattr(event, "Source", self.doc) != self.doc:
+        if self.disposed:
             return
         name = event.EventName
+        LOG.debug("Document event %s, pending=%s", name, bool(self.pending))
         if name in ("OnLoadFinished", "OnViewCreated"):
             self.modified(event)
             return
         if name in ("OnSave", "OnSaveAs", "OnSaveTo"):
+            self.confirm_previous_export()
             if self.pending is None:
                 self.save_event = name
             return
