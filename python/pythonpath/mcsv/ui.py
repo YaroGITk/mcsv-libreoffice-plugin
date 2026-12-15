@@ -90,7 +90,7 @@ def center_dialog(dialog, toolkit, parent):
 def workspace_settings(ctx, delimiter=";", parent=None):
     model = service(ctx, "com.sun.star.awt.UnoControlDialogModel")
     model.Title = "Создание набора CSV"
-    model.Width, model.Height = 270, 130
+    model.Width, model.Height = 270, 146
     model.Closeable = True
     add(model, "FixedText", "label", 10, 10, 250, 14, Label="Разделитель новых листов")
     add(
@@ -114,10 +114,11 @@ def workspace_settings(ctx, delimiter=";", parent=None):
         10,
         52,
         250,
-        42,
+        58,
         Label=(
-            "CSV сохраняет значения ячеек. Формулы превратятся в результаты, "
-            "оформление не сохранится.\n"
+            "В CSV попадут только видимые листы, строки и столбцы. "
+            "Строки, скрытые фильтром, будут пропущены.\n"
+            "Вместо формул сохранятся показанные значения.\n"
             "Настройки можно изменить через «Файл → Свойства → Пользовательские свойства»."
         ),
         MultiLine=True,
@@ -127,14 +128,14 @@ def workspace_settings(ctx, delimiter=";", parent=None):
         "Button",
         "ok",
         138,
-        105,
+        121,
         58,
         16,
         Label="Создать",
         PushButtonType=1,
         DefaultButton=True,
     )
-    add(model, "Button", "cancel", 200, 105, 58, 16, Label="Отмена", PushButtonType=2)
+    add(model, "Button", "cancel", 200, 121, 58, 16, Label="Отмена", PushButtonType=2)
     dialog = service(ctx, "com.sun.star.awt.UnoControlDialog")
     dialog.setModel(model)
     dialog.setDesignMode(False)

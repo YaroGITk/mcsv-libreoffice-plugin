@@ -47,8 +47,9 @@ class CalcTests(unittest.TestCase):
                                 "--outdir", output, source], check=True, timeout=90)
                 self.assertTrue(target.is_file(), target)
 
-            names = [f"Sheet{index}" for index in range(1, 10)]
-            hidden = set(names) - {"Sheet2", "Sheet5", "Sheet9"}
+            names = [f"Sheet{index}" for index in range(1, 9)]
+            visible = ["Sheet2", "Sheet5", "Sheet8"]
+            hidden = set(names) - set(visible)
             source = folder / "book.ods"
             neighbor = folder / "neighbor.ods"
             for target, tab_names, hidden_names in ((source, names, hidden), (neighbor, ["Other"], set())):
@@ -61,7 +62,9 @@ class CalcTests(unittest.TestCase):
             manifest = bundle / "book.mcsv"
             convert(source, bundle, "mcsv:MCSV Workspace", manifest)
             entries = json.loads(manifest.read_text(encoding="utf-8"))["sheets"]
-            self.assertEqual([entry["name"] for entry in entries], names)
+            self.assertEqual([entry["name"] for entry in entries], visible)
+            csv_root = bundle / ".mcsv" / manifest.name
+            self.assertEqual(set(csv_root.iterdir()), {csv_root / (name + ".csv") for name in visible})
             for entry in entries:
                 csv_path = bundle / ".mcsv" / manifest.name / entry["file"]
                 self.assertEqual(csv_path.read_text(encoding="utf-8").strip(), entry["name"])
@@ -69,6 +72,6 @@ class CalcTests(unittest.TestCase):
             convert(manifest, folder, "xlsx:Calc MS Excel 2007 XML", workbook)
             with zipfile.ZipFile(workbook) as archive:
                 sheets = ET.fromstring(archive.read("xl/workbook.xml")).findall(".//{*}sheet")
-            self.assertEqual([sheet.get("name") for sheet in sheets], names)
-            self.assertEqual({sheet.get("name") for sheet in sheets if sheet.get("state") == "hidden"}, hidden)
+            self.assertEqual([sheet.get("name") for sheet in sheets], visible)
+            self.assertTrue(all(sheet.get("state", "visible") == "visible" for sheet in sheets))
             self.assertEqual(neighbor.read_bytes(), before)

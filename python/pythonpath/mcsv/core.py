@@ -5,9 +5,7 @@ import json
 import os
 import re
 import shutil
-import time
 import unicodedata
-import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,7 +24,6 @@ from .legacy import (
 
 MAX_MANIFEST_BYTES = legacy.MAX_MANIFEST_BYTES
 VERSION = 2
-BACKUP_LIMIT = 3
 
 
 def filename_key(value):
@@ -208,7 +205,7 @@ def fingerprint(path, data=None):
                     "В каталоге данных есть вложенная папка или ссылка: " + file.name
                 )
             if file.name not in known:
-                result["extra:" + file.name] = file_digest(file)
+                result["extra:" + file.name] = True
     return result
 
 
@@ -273,40 +270,6 @@ def read_workspace(path, data=None):
     ]
 
 
-def backup_root(path):
-    current = data_root(path)
-    root = current.parent / ".backups" / current.name
-    if root.parent.is_symlink() or root.is_symlink():
-        raise FormatError("Недопустимый каталог резервных копий.")
-    return root
-
-
-def make_backup(path, config, source):
-    if config is None:
-        return
-    root = backup_root(path)
-    root.mkdir(parents=True, exist_ok=True)
-    target = root / (str(time.time_ns()) + ".zip")
-    tmp = target.with_suffix(".tmp")
-    try:
-        portable = normalize(config)
-        portable["data_directory"] = Path(path).name
-        with zipfile.ZipFile(tmp, "x", zipfile.ZIP_DEFLATED) as z:
-            z.writestr(Path(path).name, encode(portable))
-            for old, new in zip(config["sheets"], portable["sheets"]):
-                file = (
-                    source / old["file"]
-                    if config["version"] == 2
-                    else legacy.csv_path(path, config, old)
-                )
-                z.write(file, ".mcsv/" + Path(path).name + "/" + new["file"])
-        os.replace(tmp, target)
-        return target
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-
-
 class Snapshot:
     def __init__(self, path, data, previous, stage, old, lease=None, baseline=None):
         self.path = Path(path)
@@ -319,7 +282,6 @@ class Snapshot:
         self.installed = False
         self.lease = lease
         self.baseline = baseline
-        self.backup = None
         self.noop = False
 
     def release(self):
@@ -340,7 +302,6 @@ class Snapshot:
                     "previous": self.previous,
                     "stage": self.stage.name,
                     "old": self.old.name,
-                    "backup": self.backup.name if self.backup else None,
                 }
             ).encode(),
         )
@@ -368,8 +329,6 @@ class Snapshot:
                 shutil.rmtree(self.stage)
             self.journal.unlink(missing_ok=True)
             self.installed = False
-            if self.backup:
-                self.backup.unlink(missing_ok=True)
         finally:
             self.release()
 
@@ -386,7 +345,6 @@ class Snapshot:
             self.journal.unlink(missing_ok=True)
             self.installed = False
             cleanup_legacy(self.path, self.previous)
-            prune_backups(self.path)
         finally:
             self.release()
 
@@ -406,14 +364,6 @@ def cleanup_legacy(path, previous):
     old_root = Path(path).parent / ".mcsv" / previous["id"]
     if old_root.is_dir() and not old_root.is_symlink():
         shutil.rmtree(old_root)
-
-
-def prune_backups(path):
-    root = backup_root(path)
-    for old in sorted(root.glob("*.zip"), key=lambda p: p.name, reverse=True)[
-        BACKUP_LIMIT:
-    ]:
-        old.unlink()
 
 
 def recover(path, lease=None):
@@ -455,13 +405,6 @@ def recover(path, lease=None):
         root.parent / info["stage"],
         root.parent / info["old"],
     )
-    if info.get("backup"):
-        backup_name = info["backup"]
-        if Path(backup_name).name != backup_name or not re.fullmatch(
-            r"[0-9]+\.zip", backup_name
-        ):
-            raise FormatError("Повреждён путь резервной копии.")
-        snapshot.backup = backup_root(path) / backup_name
     current = peek_manifest(path)
     if current == snapshot.data:
         snapshot.finish()
@@ -491,6 +434,10 @@ def stage_snapshot(path, config, rows_by_sheet, expected=None):
         if expected is not None:
             check_unchanged(path, expected)
         baseline = fingerprint(path)
+        if any(key.startswith("extra:") for key in baseline):
+            raise ConflictError(
+                "В каталоге CSV есть посторонние файлы. Выберите новое имя набора через «Сохранить как…»."
+            )
         previous = peek_manifest(path)
         if previous and data_root(path, previous) != root:
             raise ConflictError(
@@ -521,17 +468,6 @@ def stage_snapshot(path, config, rows_by_sheet, expected=None):
                 writer.writerows(rows)
                 f.flush()
                 os.fsync(f.fileno())
-        listed = {i["file"] for i in (previous or {}).get("sheets", [])}
-        if root.is_dir():
-            for file in root.iterdir():
-                if file.name not in listed:
-                    if filename_key(file.name) in {
-                        filename_key(i["file"]) for i in data["sheets"]
-                    }:
-                        raise ConflictError(
-                            "Новый лист конфликтует с существующим файлом: " + file.name
-                        )
-                    shutil.copy2(file, stage / file.name)
         comparable = copy.deepcopy(previous) if previous else None
         if comparable is not None:
             comparable.pop("saved_at", None)
@@ -552,19 +488,14 @@ def stage_snapshot(path, config, rows_by_sheet, expected=None):
             result.data = copy.deepcopy(previous)
             result.noop = True
         else:
-            if previous is not None:
-                result.backup = make_backup(path, previous, root)
             data["saved_at"] = datetime.now(timezone.utc).isoformat(
                 timespec="microseconds"
             )
         result.saved_baseline = {
             "manifest": hashlib.sha256(encode(result.data)).hexdigest()
         }
-        for file in stage.iterdir():
-            prefix = (
-                "csv:" if file.name in {i["file"] for i in data["sheets"]} else "extra:"
-            )
-            result.saved_baseline[prefix + file.name] = file_digest(file)
+        for item in data["sheets"]:
+            result.saved_baseline["csv:" + item["file"]] = file_digest(stage / item["file"])
         return result
     except BaseException:
         if result:
@@ -633,7 +564,7 @@ def remove_empty_service_dirs(parent):
     hidden = Path(parent) / ".mcsv"
     if hidden.is_symlink():
         return
-    for path in (hidden / ".backups", hidden / ".locks", hidden):
+    for path in (hidden / ".locks", hidden):
         if path.is_symlink():
             continue
         try:

@@ -2,7 +2,6 @@ import copy
 import itertools
 import logging
 import os
-import shutil
 import tempfile
 from pathlib import Path
 
@@ -44,8 +43,22 @@ def local_path(url):
     return str(Path(uno.fileUrlToSystemPath(url)).absolute())
 
 
-def sheets(doc):
-    return [doc.Sheets.getByIndex(i) for i in range(doc.Sheets.Count)]
+def require_copy(is_copy):
+    if not is_copy:
+        raise core.FormatError(
+            "В документе есть скрытые листы, строки или столбцы. "
+            "Покажите их для сохранения всех данных или используйте «Сохранить как…» "
+            "под новым именем для экспорта видимой части."
+        )
+
+
+def visible_sheets(doc, is_copy):
+    for index in range(doc.Sheets.Count):
+        sheet = doc.Sheets.getByIndex(index)
+        if sheet.IsVisible:
+            yield sheet
+        else:
+            require_copy(is_copy)
 
 
 def code_name(sheet):
@@ -56,26 +69,25 @@ def code_name(sheet):
     return value
 
 
-def sheet_rows(sheet):
+def sheet_rows(sheet, is_copy):
     ranges = sheet.queryContentCells(1 | 2 | 4 | 16)
     addresses = ranges.getRangeAddresses()
     if not addresses:
         return
     last_row = max(a.EndRow for a in addresses)
     last_col = max(a.EndColumn for a in addresses)
-    for start in range(0, last_row + 1, 1000):
-        values = sheet.getCellRangeByPosition(
-            0, start, last_col, min(last_row, start + 999)
-        ).getDataArray()
-        for row in values:
-            yield [
-                (
-                    str(int(v))
-                    if isinstance(v, float) and v.is_integer()
-                    else "" if v is None else str(v)
-                )
-                for v in row
-            ]
+    used = sheet.getCellRangeByPosition(0, 0, last_col, last_row)
+    visible = used.queryVisibleCells().getRangeAddresses()
+    bands = sorted(
+        (area.StartRow, area.EndRow, area.StartColumn, area.EndColumn)
+        for area in visible
+    )
+    if bands != [(0, last_row, 0, last_col)]:
+        require_copy(is_copy)
+    for (first_row, end_row), blocks in itertools.groupby(bands, key=lambda band: band[:2]):
+        columns = [column for _, _, left, right in blocks for column in range(left, right + 1)]
+        for row in range(first_row, end_row + 1):
+            yield [sheet.getCellByPosition(column, row).String for column in columns]
 
 
 def fill_sheet(sheet, rows):
@@ -307,37 +319,6 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             )
             try:
                 core.check_unchanged(target, self.baseline, target_config)
-                baseline = dict(self.baseline)
-                listed = {item["file"] for item in source_config["sheets"]}
-                for file in source_root.iterdir():
-                    if file.name in listed:
-                        continue
-                    if core.filename_key(file.name) in {
-                        core.filename_key(p.name) for p in target_root.iterdir()
-                    }:
-                        raise core.ConflictError(
-                            "Файл уже существует в папке назначения: " + file.name
-                        )
-                    shutil.copy2(file, target_root / file.name)
-                    baseline["extra:" + file.name] = source_baseline[
-                        "extra:" + file.name
-                    ]
-                core.check_unchanged(target, baseline, target_config)
-                self.baseline = baseline
-                history = core.backup_root(source)
-                if history.exists():
-                    destination = core.backup_root(target)
-                    destination.mkdir(parents=True, exist_ok=True)
-                    for archive in history.glob("*.zip"):
-                        dest = destination / archive.name
-                        if dest.exists() and core.file_digest(dest) != core.file_digest(
-                            archive
-                        ):
-                            raise core.ConflictError(
-                                "Совпало имя резервной копии: " + archive.name
-                            )
-                        shutil.copy2(archive, dest)
-                    core.prune_backups(target)
                 core.check_unchanged(source, source_baseline, source_config)
                 if source.read_bytes() != saved_bytes:
                     raise core.ConflictError(
@@ -348,14 +329,9 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
                         "Старый исходный набор оставлен без удаления."
                     )
                 source.unlink()
-                shutil.rmtree(source_root)
-                if history.exists():
-                    for archive in history.glob("*.zip"):
-                        archive.unlink()
-                    try:
-                        history.rmdir()
-                    except OSError:
-                        pass
+                for item in source_config["sheets"]:
+                    (source_root / item["file"]).unlink()
+                source_root.rmdir()
                 core.remove_empty_service_dirs(source.parent)
             finally:
                 target_lock.release()
@@ -374,7 +350,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
                     self.pending_snapshot.finish()
                 if local_path(self.doc.URL) == path:
                     self.path, self.config = path, config
-                    self.mapping.update(mapping)
+                    self.mapping = mapping
                     self.baseline = (
                         self.pending_snapshot.saved_baseline
                         if self.pending_snapshot
@@ -396,7 +372,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
                         self.queued = True
                         self.async_service.addCallback(self, None)
             except Exception:
-                LOG.exception("Applying saved state or pruning backups failed")
+                LOG.exception("Applying saved state failed")
             self.pending = None
             self.pending_snapshot = None
             self.pending_relocation = None
