@@ -1,11 +1,7 @@
+"""Shared format primitives and the read-only v1 adapter."""
 import codecs
-import copy
-import csv
-import io
-import json
 import os
 import re
-import shutil
 import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
@@ -25,8 +21,8 @@ def new_id():
 
 
 def validate_name(name):
-    if not isinstance(name, str) or not name.strip() or len(name) > 31:
-        raise FormatError("Имя листа должно содержать от 1 до 31 символа.")
+    if not isinstance(name, str) or not name.strip() or len(name) > 255:
+        raise FormatError("Имя листа должно содержать от 1 до 255 символов.")
     if any(c in name for c in ":\\/?*[]") or name.startswith("'") or name.endswith("'"):
         raise FormatError(
             "Недопустимые символы в имени листа: : \\ / ? * [ ] или апостроф по краям."
@@ -44,17 +40,13 @@ def validate_delimiter(value):
     return value
 
 
-def new_sheet(name="Лист1", delimiter=";"):
-    return {
-        "id": new_id(),
-        "name": validate_name(name),
-        "delimiter": validate_delimiter(delimiter),
-        "encoding": "utf-8",
-    }
-
-
-def new_config():
-    return {"format": FORMAT, "version": VERSION, "id": new_id(), "sheets": []}
+def validate_encoding(encoding):
+    try:
+        codecs.lookup(encoding)
+        "".encode(encoding)
+        b"".decode(encoding)
+    except (TypeError, LookupError, UnicodeError) as exc:
+        raise FormatError("Нужна текстовая кодировка CSV.") from exc
 
 
 def validate(data):
@@ -81,7 +73,7 @@ def validate(data):
         names.add(name.casefold())
         validate_delimiter(item.get("delimiter"))
         try:
-            codecs.lookup(item["encoding"])
+            validate_encoding(item["encoding"])
         except (KeyError, TypeError, LookupError):
             raise FormatError("Неизвестная кодировка листа: " + name)
         rel = item.get("file")
@@ -107,68 +99,17 @@ def csv_path(manifest, data, item):
     expected = parent / ".mcsv" / data["id"]
     if (parent / ".mcsv").is_symlink() or expected.is_symlink():
         raise FormatError("Каталог данных не должен быть символической ссылкой.")
-    target = parent.joinpath(*PurePosixPath(item["file"]).parts).resolve()
+    target = parent
+    for part in PurePosixPath(item["file"]).parts:
+        target = target / part
+        if target.is_symlink():
+            raise FormatError("Недопустимая ссылка в пути старого CSV.")
+    target = target.resolve()
     try:
         target.relative_to(expected)
     except ValueError:
         raise FormatError("CSV находится за пределами каталога конфигурации.")
     return target
-
-
-def decode(raw):
-    if len(raw) > MAX_MANIFEST_BYTES:
-        raise FormatError("Файл конфигурации слишком большой.")
-    try:
-        text = raw.decode("utf-8-sig")
-        if not text.strip():
-            return None
-        return validate(json.loads(text))
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise FormatError("Повреждён JSON конфигурации: " + str(exc)) from exc
-
-
-def encode(data):
-    validate(data)
-    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-
-
-def read_manifest(path):
-    with open(path, "rb") as f:
-        return decode(f.read(MAX_MANIFEST_BYTES + 1))
-
-
-def read_sheet(path, item):
-    try:
-        with open(path, "r", encoding=item["encoding"], newline="") as f:
-            return list(
-                csv.reader(f, delimiter=item["delimiter"], quotechar='"', strict=True)
-            )
-    except (OSError, UnicodeError, csv.Error) as exc:
-        raise FormatError(
-            "Не удалось прочитать лист «{}»: {}\n{}".format(item["name"], path, exc)
-        ) from exc
-
-
-def read_workspace(path, data=None):
-    data = read_manifest(path) if data is None else validate(data)
-    if data is None:
-        return None, []
-    return data, [
-        read_sheet(csv_path(path, data, item), item) for item in data["sheets"]
-    ]
-
-
-def csv_bytes(rows, item):
-    buf = io.StringIO(newline="")
-    writer = csv.writer(
-        buf,
-        delimiter=validate_delimiter(item["delimiter"]),
-        quotechar='"',
-        lineterminator="\r\n",
-        quoting=csv.QUOTE_MINIMAL,
-    )
-    writer.writerows(rows)
-    return buf.getvalue().encode(item["encoding"], errors="strict")
 
 
 def atomic_write(path, raw):
@@ -183,17 +124,6 @@ def atomic_write(path, raw):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-
-
-class Snapshot:
-    def __init__(self, data, directory):
-        self.data = data
-        self.directory = directory
-
-    def abort(self):
-        if self.directory is not None:
-            shutil.rmtree(self.directory)
-            self.directory = None
 
 
 def hide_data_directory(path):
@@ -212,56 +142,3 @@ def hide_data_directory(path):
         str(path), (attrs & ~0x80) | 0x2
     ):
         raise ctypes.WinError(ctypes.get_last_error())
-
-
-def stage_snapshot(manifest, config, rows_by_sheet):
-    data = copy.deepcopy(config)
-    if len(data["sheets"]) != len(rows_by_sheet):
-        raise FormatError("Количество листов не совпадает с данными.")
-    parent = Path(manifest).absolute().parent
-    root = parent / ".mcsv" / data["id"]
-
-    for item in data["sheets"]:
-        item["file"] = ".mcsv/{}/check/{}.csv".format(data["id"], item["id"])
-    validate(data)
-    for item in data["sheets"]:
-        csv_path(manifest, data, item)
-    root.mkdir(parents=True, exist_ok=True)
-    hide_data_directory(parent / ".mcsv")
-    generation = root / new_id()
-    generation.mkdir()
-    try:
-        for item, rows in zip(data["sheets"], rows_by_sheet):
-            item["file"] = ".mcsv/{}/{}/{}.csv".format(
-                data["id"], generation.name, item["id"]
-            )
-            target = csv_path(manifest, data, item)
-            raw = csv_bytes(rows, item)
-            with open(target, "xb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-        validate(data)
-        return Snapshot(data, generation)
-    except BaseException:
-        shutil.rmtree(generation)
-        raise
-
-
-def save_workspace(path, config, rows):
-    snapshot = stage_snapshot(path, config, rows)
-    try:
-        atomic_write(path, encode(snapshot.data))
-    except BaseException:
-        snapshot.abort()
-        raise
-    return snapshot.data
-
-
-def initialize_empty(path):
-
-    if read_manifest(path) is not None:
-        raise FormatError("Конфигурация уже существует.")
-    data = new_config()
-    data["sheets"].append(new_sheet())
-    return save_workspace(path, data, [[]])
