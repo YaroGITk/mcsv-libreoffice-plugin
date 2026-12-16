@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python/pythonpath"))
-from mcsv import core
+from mcsv import core, validation
 
 
 class StorageTests(unittest.TestCase):
@@ -285,10 +285,10 @@ class StorageTests(unittest.TestCase):
             core.validate(self.d)
 
     def test_oversize_json_and_csv_rejected_before_replace(self):
-        with patch.object(core, "MAX_MANIFEST_BYTES", 400):
+        with patch.object(validation, "MAX_MANIFEST_BYTES", 400):
             with self.assertRaises(core.FormatError):
                 core.encode(dict(self.d, note="x" * 500))
-        with patch.object(core, "MAX_FIELD_CHARS", 10):
+        with patch.object(validation, "MAX_FIELD_CHARS", 10):
             with self.assertRaises(core.FormatError):
                 core.save_workspace(self.p, self.d, [[["x" * 11]]])
         self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
@@ -297,7 +297,7 @@ class StorageTests(unittest.TestCase):
         cfg = core.new_config()
         cfg["sheets"] = [core.new_sheet("Sheet" + str(i)) for i in range(50)]
         data = core.save_workspace(self.p, cfg, [[] for _ in cfg["sheets"]])
-        with patch.object(core.legacy, "validate_name", wraps=core.legacy.validate_name) as check:
+        with patch.object(validation, "validate_name", wraps=validation.validate_name) as check:
             core.fingerprint(self.p, data)
             self.assertEqual(check.call_count, 50)
 

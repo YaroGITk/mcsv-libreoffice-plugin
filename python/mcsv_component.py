@@ -1,4 +1,4 @@
-"""Registered UNO import/export filter for the .mcsv document type."""
+"""Фильтр импорта и экспорта MCSV для LibreOffice Calc."""
 import copy
 from pathlib import Path
 import sys
@@ -10,6 +10,7 @@ import unohelper
 from com.sun.star.document import XFilter, XImporter, XExporter, XExtendedFilterDetection
 from com.sun.star.lang import XServiceInfo
 from mcsv import cells, core, ui, runtime
+from mcsv.errors import error_message
 
 TYPE = 'org.csvworkspace.mcsv'
 IMPLEMENTATION = 'org.csvworkspace.MCSVFilter'
@@ -23,7 +24,6 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         self.doc = None
         self.mode = None
         self.cancelled = False
-        runtime.LOG.info('MCSV filter instance created')
 
     def getImplementationName(self):
         return IMPLEMENTATION
@@ -37,12 +37,10 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
     def setTargetDocument(self, doc):
         self.cancelled = False
         self.doc, self.mode = doc, 'import'
-        runtime.LOG.info('MCSV target document attached for import')
 
     def setSourceDocument(self, doc):
         self.cancelled = False
         self.doc, self.mode = doc, 'export'
-        runtime.LOG.info('MCSV source document attached for export')
 
     def cancel(self):
         self.cancelled = True
@@ -54,7 +52,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
 
     def filter(self, descriptor):
         args = {}
-        runtime.LOG.info('MCSV filter entered: mode=%s', self.mode)
+        runtime.LOG.info('Запущен фильтр MCSV. Режим %s', {'import': 'чтение', 'export': 'запись'}.get(self.mode, 'не задан'))
         try:
             args = runtime.properties(descriptor)
 
@@ -71,12 +69,12 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         except cells.Cancelled:
             return False
         except Exception as exc:
-            runtime.LOG.exception('MCSV filter failed')
+            runtime.LOG.exception('Ошибка фильтра MCSV')
             try:
                 if not args.get('Hidden', False) and self.doc is not None and not runtime.hidden(self.doc):
-                    ui.message(self.ctx, str(exc))
+                    ui.message(self.ctx, error_message(exc))
             except Exception:
-                runtime.LOG.exception('Could not display MCSV error dialog')
+                runtime.LOG.exception('Не удалось показать сообщение об ошибке MCSV')
             return False
 
     def load(self, path, args):

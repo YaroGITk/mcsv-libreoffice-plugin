@@ -2,16 +2,12 @@
 from array import array
 from bisect import bisect_left, bisect_right
 
-from . import core
-
-
-class Cancelled(Exception):
-    pass
+from .errors import Cancelled, FormatError
 
 
 def require_copy(is_copy):
     if not is_copy:
-        raise core.FormatError(
+        raise FormatError(
             "В документе есть скрытые данные или значения под объединёнными ячейками. "
             "Покажите данные перед перезаписью или сохраните видимую часть под новым именем."
         )
@@ -120,7 +116,7 @@ def fill_sheet(sheet, rows, cancelled=None):
         if cancelled and cancelled():
             raise Cancelled()
         if len(widths) >= max_rows or len(row) > max_cols:
-            raise core.FormatError("CSV превышает допустимое число строк или столбцов Calc.")
+            raise FormatError("CSV превышает допустимое число строк или столбцов Calc.")
         if chunk and (len(chunk) >= 1000 or (len(chunk) + 1) * max(width, len(row)) > 65536):
             flush(len(widths) - len(chunk))
             chunk.clear()

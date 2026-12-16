@@ -237,7 +237,7 @@ class SessionTests(unittest.TestCase):
         model, dialog, toolkit, field = Mock(), Mock(), Mock(), Mock()
         dialog.execute.side_effect = [1, 1]
         dialog.getControl.return_value = field
-        field.getText.side_effect = ['"', "TAB"]
+        field.getText.side_effect = ['"', "Табуляция"]
         with patch.object(ui, "service", side_effect=[model, dialog, toolkit]), \
                 patch.object(ui, "message") as alert, patch.object(ui, "center_dialog"):
             self.assertEqual(ui.workspace_settings(self.ctx), "\t")

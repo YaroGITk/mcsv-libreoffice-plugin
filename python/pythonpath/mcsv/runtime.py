@@ -13,12 +13,13 @@ from com.sun.star.document import XDocumentEventListener
 from com.sun.star.util import XModifyListener
 
 from . import cells, core, ui
+from .errors import error_message
 
 FILTER = "MCSV Workspace"
 
 
 class _LimitedLog(RotatingFileHandler):
-    """Cap diagnostics in place without archives or user data in tracebacks."""
+    """Ограничивает размер журнала и исключает данные из текста исключений."""
     def doRollover(self):
         self.stream.seek(0)
         self.stream.truncate(0)
@@ -26,7 +27,7 @@ class _LimitedLog(RotatingFileHandler):
     def format(self, record):
         safe = copy.copy(record)
         if safe.exc_info:
-            safe.msg = safe.getMessage() + " (%s)" % safe.exc_info[0].__name__
+            safe.msg = safe.getMessage() + f" ({safe.exc_info[0].__name__})"
             safe.args = ()
             safe.exc_info = safe.exc_text = None
         return super().format(safe)
@@ -213,21 +214,21 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         self.busy = True
         try:
             if self.doc.isModified():
-                LOG.info("Post-save actions deferred until the next save")
+                LOG.info("Перенос или переоткрытие отложены до следующего сохранения")
                 return
             if self.relocate_to:
                 self.relocate_bundle()
             if self.reload_required:
                 self.reload_saved_document()
         except Exception as exc:
-            LOG.exception("Post-save relocation or reload failed")
+            LOG.exception("Ошибка переноса или переоткрытия набора")
             if hidden(self.doc):
                 return
             ui.message(
                 self.ctx,
                 "Данные сохранены, но завершить перенос или переоткрытие не удалось.\n"
                 "Оформление на экране может отличаться от сохранённого CSV.\n"
-                + str(exc),
+                + error_message(exc),
                 self.parent(),
             )
         finally:
@@ -235,7 +236,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
 
     def reload_saved_document(self):
         if self.doc.isModified():
-            LOG.info("Reload deferred: newer unsaved edits exist")
+            LOG.info("Переоткрытие отложено из-за новых правок")
             return
         core.check_unchanged(self.path, self.baseline, self.config)
         controller = self.doc.getCurrentController()
@@ -252,7 +253,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             if not self.disposed:
                 self.reload_required = True
             raise
-        LOG.info("Saved MCSV reload dispatched")
+        LOG.info("Запрошено переоткрытие набора MCSV")
 
     def relocate_bundle(self):
         target = Path(self.relocate_to)
@@ -299,7 +300,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         try:
             sync_properties(self.doc, self.config)
         except Exception:
-            LOG.exception("Could not update CSV settings")
+            LOG.exception("Не удалось обновить настройки CSV")
         if operation.reload or self.relocation:
             self.relocate_to = operation.relocation
         self.reload_required = self.reload_required or operation.reload
@@ -335,16 +336,16 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             else:
                 operation.plan.close()
         except Exception as exc:
-            LOG.exception("Could not finalize MCSV operation")
+            LOG.exception("Не удалось завершить сохранение MCSV")
             if name.endswith("Done"):
                 try:
                     if self.doc.URL and core.same_path(local_path(self.doc.URL), operation.plan.path):
                         self.doc.setModified(True)
                 except Exception:
-                    LOG.exception("Could not mark the document as modified")
+                    LOG.exception("Не удалось пометить документ как изменённый")
             if not hidden(self.doc):
                 ui.message(self.ctx, "Сохранение не подтверждено. Проверьте .mcsv и CSV перед коммитом.\n"
-                           + str(exc), self.parent())
+                           + error_message(exc), self.parent())
         finally:
             self.pending = None
 
@@ -354,7 +355,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             try:
                 self.pending.plan.close()
             except Exception:
-                LOG.exception("Could not close pending CSV streams")
+                LOG.exception("Не удалось закрыть потоки CSV")
             finally:
                 self.pending = None
         if self in SESSIONS:

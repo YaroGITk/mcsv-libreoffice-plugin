@@ -1,4 +1,4 @@
-"""Validate the UNO registrations and build a reproducible, self-contained OXT."""
+"""Проверка регистрации UNO и воспроизводимая сборка расширения."""
 import ast
 import os
 import tempfile
@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ("__init__", "cells", "core", "guard", "legacy", "runtime", "ui")
+MODULES = ("__init__", "cells", "core", "errors", "format", "guard", "legacy", "runtime", "ui", "validation")
 COMPONENT = "python/mcsv_component.py"
 METADATA = ("description.xml", "META-INF/manifest.xml", "Types.xcu", "Filters.xcu")
 FILES = METADATA + (COMPONENT,) + tuple("python/pythonpath/mcsv/" + m + ".py" for m in MODULES)
@@ -21,7 +21,7 @@ def registrations(files):
     entries = ET.fromstring(files["META-INF/manifest.xml"])
     paths = {entry.get(MANIFEST + "full-path") for entry in entries}
     if paths != {COMPONENT, "Filters.xcu", "Types.xcu"}:
-        raise ValueError("OXT manifest does not match the component list")
+        raise ValueError("Список компонентов не совпадает с описанием OXT.")
 
     def properties(node):
         return {p.get(OOR + "name"): p.findtext("value") for p in node.findall("prop")}
@@ -30,12 +30,12 @@ def registrations(files):
     type_node = types.find("./node/node")
     f, t = properties(filter_node), properties(type_node)
     if not {"IMPORT", "EXPORT", "3RDPARTYFILTER"} <= set((f.get("Flags") or "").split()):
-        raise ValueError("Missing UNO filter flags")
+        raise ValueError("В описании фильтра UNO не хватает обязательных флагов.")
     if not (f["Type"] == type_node.get(OOR + "name") == "org.csvworkspace.mcsv"
             and t["PreferredFilter"] == filter_node.get(OOR + "name") == "MCSV Workspace"
             and t["Extensions"] == "mcsv"
             and t["DetectService"] == f["FilterService"] == "org.csvworkspace.MCSVFilter"):
-        raise ValueError("Inconsistent UNO filter/type registration")
+        raise ValueError("Фильтр UNO и тип файла зарегистрированы несогласованно.")
     description = ET.fromstring(files["description.xml"])
     return description.find("{*}version").attrib["value"]
 
@@ -59,7 +59,7 @@ def build(root=ROOT):
                 archive.writestr(entry, content, compress_type=zipfile.ZIP_DEFLATED)
         with zipfile.ZipFile(temp) as archive:
             if archive.testzip() or archive.namelist() != list(FILES):
-                raise ValueError("Invalid OXT")
+                raise ValueError("Собранный файл OXT не прошёл проверку.")
         os.replace(temp, out)
     finally:
         if os.path.exists(temp):
@@ -67,7 +67,18 @@ def build(root=ROOT):
     return version, out
 
 
-if __name__ == "__main__":
-    version, path = build()
-    print("MCSV Workspace", version)
+def main() -> None:
+    try:
+        version, path = build()
+    except OSError as exc:
+        raise SystemExit(f"Ошибка сборки. Проверьте доступ к файлу {exc.filename or ROOT}.") from None
+    except (SyntaxError, ET.ParseError) as exc:
+        raise SystemExit(f"Ошибка синтаксиса в исходных файлах. Строка {exc.lineno}.") from None
+    except ValueError as exc:
+        raise SystemExit(f"Ошибка сборки. {exc}") from None
+    print(f"Собрано расширение MCSV Workspace {version}")
     print(path)
+
+
+if __name__ == "__main__":
+    main()

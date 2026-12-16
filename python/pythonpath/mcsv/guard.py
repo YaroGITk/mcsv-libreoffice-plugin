@@ -2,11 +2,7 @@
 import os
 from pathlib import Path
 
-from .legacy import FormatError
-
-
-class ConflictError(FormatError):
-    pass
+from .errors import ConflictError, FormatError
 
 
 class SaveLock:
@@ -31,7 +27,7 @@ class SaveLock:
                 fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 # A previous owner may have unlinked the name before our flock.
                 if not os.path.samestat(os.fstat(self.file), path.stat()):
-                    raise OSError("Lock changed")
+                    raise OSError("Блокировка изменилась")
         except OSError as exc:
             if self.file is not None:
                 os.close(self.file)
