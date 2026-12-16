@@ -100,6 +100,20 @@ class SessionTests(unittest.TestCase):
                 message.assert_not_called()
             self.assertIsNone(session.pending)
 
+    def test_copy_to_event_releases_each_export_immediately(self):
+        self.doc.URL = ""
+        session = self.session()
+        for event in ("OnCopyTo", "OnSaveTo", "OnCopyTo"):
+            self.event(session, event)
+            snapshot = core.stage_snapshot(self.path, self.config, [[[event]]])
+            snapshot.install()
+            core.atomic_write(self.path, core.encode(snapshot.data))
+            session.pending = runtime.PendingSave(snapshot, {}, {}, None, True, session.save_event)
+            self.event(session, event + "Done")
+            self.assertIsNone(session.pending)
+            self.assertIsNone(snapshot.lease)
+            self.assertFalse(snapshot.journal.exists())
+
     def test_confirm_untitled_export_before_next_operation(self):
         self.doc.URL = ""
         session = self.session()
@@ -176,3 +190,90 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(core.delimiter_value("TAB"), "\t")
         self.assertEqual(core.delimiter_value("\\t"), "\t")
         self.assertEqual(core.delimiter_value(","), ",")
+
+
+    def test_settings_retry_invalid_delimiter_and_dispose_dialog(self):
+        model, dialog, toolkit, field = Mock(), Mock(), Mock(), Mock()
+        dialog.execute.side_effect = [1, 1]
+        dialog.getControl.return_value = field
+        field.getText.side_effect = ['"', "TAB"]
+        with patch.object(ui, "service", side_effect=[model, dialog, toolkit]), \
+                patch.object(ui, "message") as alert, patch.object(ui, "center_dialog"):
+            self.assertEqual(ui.workspace_settings(self.ctx), "\t")
+        alert.assert_called_once()
+        dialog.dispose.assert_called_once()
+        dialog.removeTopWindowListener.assert_called_once()
+
+    def test_dialog_cancel_does_not_create_files(self):
+        f = MCSVFilter(self.ctx)
+        self.doc.getArgs.return_value = ()
+        f.setSourceDocument(self.doc)
+        target = self.folder / "cancel.mcsv"
+        with patch.object(runtime, "document_default", return_value=";"), \
+                patch.object(ui, "workspace_settings", return_value=None):
+            self.assertFalse(f.filter([SimpleNamespace(Name="URL", Value="file:" + str(target))]))
+        self.assertFalse(target.exists())
+        self.assertIsNone(runtime.get_session(self.doc))
+
+    def test_dialog_cancel_and_confirm_focus(self):
+        model, dialog, toolkit = Mock(), Mock(), Mock()
+        dialog.execute.return_value = 0
+        with patch.object(ui, "service", side_effect=[model, dialog, toolkit]), \
+                patch.object(ui, "center_dialog"):
+            self.assertIsNone(ui.workspace_settings(self.ctx))
+        dialog.dispose.assert_called_once()
+        focus = ui.InitialFocus(dialog)
+        dialog.getControl.return_value.getText.return_value = "TAB"
+        focus.windowActivated(None)
+        focus.windowActivated(None)
+        dialog.getControl.return_value.setFocus.assert_called_once()
+        focus.disposing(None)
+        self.assertIsNone(focus.dialog)
+
+    def test_failed_copy_event_rolls_back(self):
+        session = self.session()
+        self.event(session, "OnCopyTo")
+        snapshot = core.stage_snapshot(self.path, self.config, [[["discard"]]])
+        snapshot.install()
+        session.pending = runtime.PendingSave(snapshot, {}, {}, None, True, session.save_event)
+        self.event(session, "OnCopyToFailed")
+        self.assertIsNone(session.pending)
+        self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
+
+    def test_failed_reload_restores_flag(self):
+        session = self.session()
+        session.reload_required = True
+        dispatcher = Mock()
+        dispatcher.executeDispatch.return_value = False
+        with patch.object(ui, "service", return_value=dispatcher), self.assertRaises(core.FormatError):
+            session.reload_saved_document()
+        self.assertTrue(session.reload_required)
+
+    def test_user_properties_removed_or_updated_without_modifying_content(self):
+        props = self.doc.DocumentProperties.UserDefinedProperties
+        info = props.getPropertySetInfo.return_value
+        old_name = runtime.SHEET_PROPERTY + "Removed"
+        info.getProperties.return_value = [SimpleNamespace(Name=old_name)]
+        info.hasPropertyByName.return_value = False
+        self.config["default_delimiter"] = "\t"
+        runtime.sync_properties(self.doc, self.config)
+        props.removeProperty.assert_called_once_with(old_name)
+        props.addProperty.assert_any_call(runtime.DEFAULT_PROPERTY, 128, "TAB")
+        self.doc.setModified.assert_called_once_with(False)
+
+
+    def test_log_truncation_excludes_exception_contents(self):
+        path = self.folder / "test.log"
+        handler = runtime._LimitedLog(path, maxBytes=64, backupCount=0, encoding="utf-8")
+        try:
+            for i in range(30):
+                handler.emit(logging.makeLogRecord({"msg": "routine diagnostic %d" % i}))
+            try:
+                raise ValueError("private.csv")
+            except ValueError:
+                handler.emit(logging.makeLogRecord({"msg": "failed", "exc_info": sys.exc_info()}))
+        finally:
+            handler.close()
+        self.assertLessEqual(path.stat().st_size, 64)
+        self.assertNotIn(b"private.csv", path.read_bytes())
+        self.assertFalse(path.with_name("test.log.1").exists())

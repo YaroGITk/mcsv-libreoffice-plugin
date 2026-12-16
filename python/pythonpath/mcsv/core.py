@@ -78,49 +78,33 @@ def normalize(config):
     return result
 
 
+def _csv_name(file):
+    if (not isinstance(file, str) or file != Path(file).name
+            or any(c in file for c in "/\\:\x00")
+            or not file.endswith(".csv") or file in (".csv", "..csv")):
+        raise FormatError("В конфигурации допустимы только имена CSV, без путей.")
+    return filename_key(file)
+
+
 def validate(data):
     if isinstance(data, dict) and data.get("version") == 1:
         return legacy.validate(data)
-    if (
-        not isinstance(data, dict)
-        or data.get("format") != "mcsv"
-        or type(data.get("version")) is not int
-        or data["version"] != 2
-    ):
-        raise FormatError("Неподдерживаемый формат MCSV.")
+    sheets = legacy.sheet_list(data, VERSION)
     if "data_directory" in data:
         validate_directory(data["data_directory"])
     if "default_delimiter" in data:
         validate_delimiter(data["default_delimiter"])
-    if not isinstance(data.get("sheets"), list) or not data["sheets"]:
-        raise FormatError("Нужен хотя бы один лист.")
     names, files = set(), set()
-
-    for item in data["sheets"]:
-        if not isinstance(item, dict):
-            raise FormatError("Некорректное описание листа.")
-        name = validate_name(item.get("name"))
+    for item in sheets:
+        name = filename_key(legacy.validate_item(item))
         if type(item.get("visible", True)) is not bool:
             raise FormatError("Признак видимости листа должен быть логическим значением.")
-        validate_delimiter(item.get("delimiter"))
-        try:
-            legacy.validate_encoding(item["encoding"])
-        except (KeyError, TypeError, LookupError):
-            raise FormatError("Неизвестная кодировка.")
-        file = item.get("file")
-        if (
-            not isinstance(file, str)
-            or file != Path(file).name
-            or any(c in file for c in "/\\:\x00")
-            or not file.endswith(".csv")
-            or file in (".csv", "..csv")
-        ):
-            raise FormatError("В конфигурации допустимы только имена CSV, без путей.")
-        if filename_key(name) in names or filename_key(file) in files:
+        file = _csv_name(item.get("file"))
+        if name in names or file in files:
             raise FormatError("Повторяющееся имя листа или CSV.")
-        names.add(filename_key(name))
-        files.add(filename_key(file))
-    if not any(item.get("visible", True) for item in data["sheets"]):
+        names.add(name)
+        files.add(file)
+    if not any(item.get("visible", True) for item in sheets):
         raise FormatError("Хотя бы один лист должен быть видимым.")
     return data
 

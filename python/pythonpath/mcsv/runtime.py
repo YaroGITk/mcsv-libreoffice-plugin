@@ -17,13 +17,28 @@ from . import cells, core, ui
 FILTER = "MCSV Workspace"
 
 
+class _LimitedLog(RotatingFileHandler):
+    """Cap diagnostics in place without archives or user data in tracebacks."""
+    def doRollover(self):
+        self.stream.seek(0)
+        self.stream.truncate(0)
+
+    def format(self, record):
+        safe = copy.copy(record)
+        if safe.exc_info:
+            safe.msg = safe.getMessage() + " (%s)" % safe.exc_info[0].__name__
+            safe.args = ()
+            safe.exc_info = safe.exc_text = None
+        return super().format(safe)
+
+
 LOG = logging.getLogger("mcsv")
 if not LOG.handlers:
     try:
         suffix = str(os.getuid()) if hasattr(os, "getuid") else "user"
-        handler = RotatingFileHandler(
+        handler = _LimitedLog(
             str(Path(tempfile.gettempdir()) / ("mcsv-" + suffix + ".log")),
-            encoding="utf-8", maxBytes=256 * 1024, backupCount=1, delay=True,
+            encoding="utf-8", maxBytes=256 * 1024, backupCount=0, delay=True,
         )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     except OSError:
@@ -293,7 +308,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             self.async_service.addCallback(self, None)
 
     def confirm_previous_export(self):
-        """Some Calc versions omit OnSaveToDone for an untitled document."""
+        """Resolve a missing copy event only if the on-disk commit is verifiable."""
         operation = self.pending
         if operation is None or self.busy:
             return
@@ -309,8 +324,8 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
     def documentEventOccured(self, event):
         if self.disposed:
             return
-        name = event.EventName
-        LOG.debug("Document event %s, pending=%s", name, bool(self.pending))
+        # Calc uses OnCopyTo for storeToURL. Other callers may emit OnSaveTo.
+        name = event.EventName.replace("OnCopyTo", "OnSaveTo", 1)
         if name in ("OnLoadFinished", "OnViewCreated"):
             self.modified(event)
             return

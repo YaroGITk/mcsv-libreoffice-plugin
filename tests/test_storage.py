@@ -227,6 +227,120 @@ class StorageTests(unittest.TestCase):
         cfg = core.new_config()
         cfg["sheets"] = [core.new_sheet("Sheet" + str(i)) for i in range(50)]
         data = core.save_workspace(self.p, cfg, [[] for _ in cfg["sheets"]])
-        with patch.object(core, "validate_name", wraps=core.validate_name) as check:
+        with patch.object(core.legacy, "validate_name", wraps=core.legacy.validate_name) as check:
             core.fingerprint(self.p, data)
-            self.assertLessEqual(check.call_count, 50)
+            self.assertEqual(check.call_count, 50)
+
+
+    def test_old_v2_without_directory_and_default_delimiter(self):
+        config = dict(self.d)
+        config.pop("data_directory")
+        config.pop("default_delimiter")
+        self.p.write_bytes(core.encode(config))
+        original = core.read_workspace(self.p)
+        self.assertEqual(original[0], config)
+        updated = core.save_workspace(self.p, *original)
+        self.assertEqual(updated["default_delimiter"], ";")
+        self.assertEqual(core.read_workspace(self.p)[1], [[["original"]]])
+
+    def test_renaming_manifest_does_not_rename_csv_directory(self):
+        renamed = self.p.with_name("renamed.mcsv")
+        self.p.rename(renamed)
+        saved = core.save_workspace(renamed, self.d, [[["edited"]]])
+        self.assertEqual(saved["data_directory"], self.p.name)
+        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "edited")
+
+    def test_state_digest_uses_the_parsed_manifest_bytes(self):
+        decode = core.decode
+        changed = dict(self.d, default_delimiter=",")
+        calls = []
+
+        def external_edit(raw):
+            state = decode(raw)
+            calls.append(1)
+            if len(calls) == 2:
+                self.p.write_bytes(core.encode(changed))
+            return state
+
+        with patch.object(core, "decode", external_edit):
+            config, baseline = core.read_state(self.p)
+        self.assertEqual(config, self.d)
+        self.assertEqual(core.read_manifest(self.p), changed)
+        with self.assertRaises(core.ConflictError):
+            core.check_unchanged(self.p, baseline, config)
+
+    def test_partial_first_install_is_cleaned(self):
+        new = self.folder / "new.mcsv"
+        snapshot = core.stage_snapshot(new, self.cfg, [[["test"]]])
+        snapshot.install()
+        snapshot.release()
+        core.recover(new)
+        core.recover(new)
+        self.assertFalse(snapshot.root.exists())
+        self.assertFalse(snapshot.journal.exists())
+
+    def test_new_manifest_recovery_can_repeat_after_cleanup(self):
+        s = self.prepare()
+        s.install()
+        core.atomic_write(self.p, core.encode(s.data))
+        s.release()
+        (s.old / self.csv.name).unlink()
+        core.recover(self.p)
+        core.recover(self.p)
+        self.assertFalse(s.old.exists())
+        self.assertFalse(s.journal.exists())
+        self.assertEqual(core.read_workspace(self.p)[1], [[["edited"]]])
+
+    def test_broken_or_inconsistent_journal_retains_both_versions(self):
+        s = self.prepare()
+        s.install()
+        s.release()
+        info = json.loads(s.journal.read_bytes())
+        for invalid in (b"{", b"{}", json.dumps(dict(info, old="unknown")).encode()):
+            s.journal.write_bytes(invalid)
+            with self.assertRaises(core.FormatError):
+                core.recover(self.p)
+            self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "edited")
+            self.assertTrue((s.old / self.csv.name).exists())
+
+    def test_legacy_unshared_upgrade_cleans_only_owned_csv(self):
+        path, old = self.legacy()
+        config, rows = core.read_workspace(path)
+        core.save_workspace(path, config, rows)
+        self.assertFalse(old.exists())
+        self.assertEqual(core.read_workspace(path)[1], rows)
+
+    def test_cancel_during_stage_releases_lock_and_removes_only_stage(self):
+        from mcsv.cells import Cancelled
+
+        def interrupted():
+            yield ["part"]
+            raise Cancelled()
+
+        with self.assertRaises(Cancelled):
+            core.save_workspace(self.p, self.d, [interrupted()])
+        self.assertEqual(list(self.csv.parent.parent.iterdir()), [self.csv.parent])
+        self.assertEqual(core.read_workspace(self.p)[1], [[["original"]]])
+        core.save_workspace(self.p, self.d, [[["after"]]])
+
+    def test_csv_reader_restores_process_field_limit(self):
+        import csv
+
+        old = csv.field_size_limit()
+        reader = core.iter_sheet(self.csv, self.d["sheets"][0])
+        try:
+            self.assertEqual(next(reader), ["original"])
+            self.assertEqual(csv.field_size_limit(), old)
+        finally:
+            reader.close()
+
+    def test_invalid_manifest_entries(self):
+        for change in ({"file": "../A.csv"}, {"file": "x/y.csv"}, {"name": ""},
+                       {"delimiter": '"'}, {"encoding": None}, {"encoding": "unknown"},
+                       {"visible": 0}):
+            item = dict(self.d["sheets"][0], **change)
+            with self.subTest(change=change), self.assertRaises(core.FormatError):
+                core.validate(dict(self.d, sheets=[item]))
+        for version in (True, 1.0, 3, "2"):
+            with self.assertRaises(core.FormatError):
+                core.validate(dict(self.d, version=version))

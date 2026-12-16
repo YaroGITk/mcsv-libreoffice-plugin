@@ -2,7 +2,9 @@
 import copy
 from pathlib import Path
 import sys
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'pythonpath'))
+LIBRARY = str(Path(__file__).resolve().parent / 'pythonpath')
+if LIBRARY not in sys.path:
+    sys.path.insert(0, LIBRARY)
 import uno
 import unohelper
 from com.sun.star.document import XFilter, XImporter, XExporter, XExtendedFilterDetection
@@ -128,7 +130,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         options = runtime.properties(args.get('FilterData', ()))
         if 'DefaultDelimiter' in options:
             delimiter = core.delimiter_value(options['DefaultDelimiter'])
-        if session is None and not args.get('Hidden') and not runtime.hidden(self.doc):
+        if (not session or not session.path) and not args.get('Hidden') and not runtime.hidden(self.doc):
             controller = self.doc.getCurrentController()
             parent = controller.Frame.ContainerWindow if controller else None
             return ui.workspace_settings(self.ctx, delimiter, parent)

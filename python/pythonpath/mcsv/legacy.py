@@ -49,48 +49,51 @@ def validate_encoding(encoding):
         raise FormatError("Нужна текстовая кодировка CSV.") from exc
 
 
-def validate(data):
+def sheet_list(data, version):
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise FormatError("Это не конфигурация MCSV.")
-    if type(data.get("version")) is not int or data["version"] != VERSION:
+    if type(data.get("version")) is not int or data["version"] != version:
         raise FormatError("Неподдерживаемая версия MCSV.")
-    if not isinstance(data.get("id"), str) or not ID_RE.fullmatch(data["id"]):
-        raise FormatError("Некорректный идентификатор конфигурации.")
     sheets = data.get("sheets")
     if not isinstance(sheets, list) or not sheets:
         raise FormatError("Конфигурация должна содержать хотя бы один лист.")
+    return sheets
+
+
+def validate_item(item):
+    if not isinstance(item, dict):
+        raise FormatError("Некорректное описание листа.")
+    validate_delimiter(item.get("delimiter"))
+    validate_encoding(item.get("encoding"))
+    return validate_name(item.get("name"))
+
+
+def _legacy_path(rel, uid):
+    if not isinstance(rel, str) or "\\" in rel or "\x00" in rel:
+        raise FormatError("Некорректный путь CSV.")
+    parts = PurePosixPath(rel).parts
+    if (len(parts) < 3 or parts[:2] != (".mcsv", uid)
+            or ".." in parts or not rel.endswith(".csv")):
+        raise FormatError("CSV должен находиться внутри .mcsv/" + uid)
+    return parts
+
+
+def validate(data):
+    sheets = sheet_list(data, VERSION)
+    if not isinstance(data.get("id"), str) or not ID_RE.fullmatch(data["id"]):
+        raise FormatError("Некорректный идентификатор конфигурации.")
     ids, names, paths = set(), set(), set()
     for item in sheets:
-        if not isinstance(item, dict):
-            raise FormatError("Некорректное описание листа.")
+        name = validate_item(item).casefold()
         sid = item.get("id")
         if not isinstance(sid, str) or not ID_RE.fullmatch(sid) or sid in ids:
             raise FormatError("Некорректный или повторяющийся идентификатор листа.")
+        parts = _legacy_path(item.get("file"), data["id"])
+        if name in names or parts in paths:
+            raise FormatError("Повторяющееся имя листа или CSV.")
         ids.add(sid)
-        name = validate_name(item.get("name"))
-        if name.casefold() in names:
-            raise FormatError("Повторяющееся имя листа: " + name)
-        names.add(name.casefold())
-        validate_delimiter(item.get("delimiter"))
-        try:
-            validate_encoding(item["encoding"])
-        except (KeyError, TypeError, LookupError):
-            raise FormatError("Неизвестная кодировка листа: " + name)
-        rel = item.get("file")
-        if not isinstance(rel, str) or "\\" in rel or "\x00" in rel:
-            raise FormatError("Некорректный путь CSV.")
-        parts = PurePosixPath(rel).parts
-        if (
-            len(parts) < 3
-            or parts[:2] != (".mcsv", data["id"])
-            or ".." in parts
-            or "." in parts
-            or not rel.endswith(".csv")
-        ):
-            raise FormatError("CSV должен находиться внутри .mcsv/" + data["id"])
-        if rel in paths:
-            raise FormatError("Один CSV назначен нескольким листам.")
-        paths.add(rel)
+        names.add(name)
+        paths.add(parts)
     return data
 
 
