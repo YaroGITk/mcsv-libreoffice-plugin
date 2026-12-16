@@ -80,18 +80,15 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
             return False
 
     def load(self, path, args):
-        config, baseline = core.read_state(path, read_only=args.get('ReadOnly', False))
-        was_empty = False
-        if config is None:
-            was_empty = True
-            if args.get('ReadOnly', False):
-                raise core.FormatError('Нельзя создать конфигурацию в пустом файле, открытом только для чтения.')
-            config = core.initialize_empty(path)
-
-            baseline = core.fingerprint(path, config)
-        for item in config['sheets']:
-            if baseline.get('csv:' + item['file']) is None:
-                raise core.FormatError('Отсутствует CSV листа «' + item['name'] + '». Перенесите папку набора целиком.')
+        config, baseline = core.read_state(path)
+        was_empty = config is None
+        if was_empty:
+            config = core.new_config()
+            config['sheets'] = [core.new_sheet()]
+        else:
+            for item in config['sheets']:
+                if baseline.get('csv:' + item['file']) is None:
+                    raise core.FormatError('Отсутствует CSV листа «' + item['name'] + '». Перенесите папку набора целиком.')
 
         self.doc.lockControllers()
         try:
@@ -109,7 +106,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
                 sheet.CodeName = 'mcsv_' + core.new_id()
                 key = runtime.code_name(sheet)
                 widths[key] = cells.fill_sheet(
-                    sheet, core.iter_sheet(core.csv_path(path, config, item), item),
+                    sheet, () if was_empty else core.iter_sheet(core.csv_path(path, config, item), item),
                     lambda: self.cancelled,
                 )
                 mapping[key] = copy.deepcopy(item)
@@ -117,11 +114,9 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
             self.doc.Sheets.removeByName(temporary)
         finally:
             self.doc.unlockControllers()
-        core.check_unchanged(path, baseline, config)
+        core.check_unchanged(path, baseline, None if was_empty else config)
         runtime.sync_properties(self.doc, config)
-        session = runtime.Session(self.ctx, self.doc, path, config, mapping, baseline, widths)
-        if was_empty and core.bundle_path(path) != Path(path):
-            session.relocate_to = str(core.bundle_path(path))
+        runtime.Session(self.ctx, self.doc, path, config, mapping, baseline, widths)
         return True
 
     def _settings(self, session, args):
@@ -165,8 +160,8 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
             target, source = session.relocation
             if Path(path) != target or self.doc.isModified():
                 raise core.ConflictError('Документ изменился перед переносом.')
-            snapshot = core.stage_snapshot(path, source[1], None, source=source)
-            return runtime.PendingSave(snapshot, session.mapping, session.widths,
+            plan = core.prepare_save(path, source[1], None, source=source)
+            return runtime.PendingSave(plan, session.mapping, session.widths,
                                        None, False, session.save_event)
         is_copy = not session or not core.same_path(session.path, path)
         delimiter = self._settings(session, args)
@@ -179,15 +174,13 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
                 raise core.FormatError('В папке набора уже есть файл: ' + str(relocation))
         config, mapping, widths, rows = self._collect(session, is_copy, delimiter)
         expected = session.baseline if not is_copy else None
-        snapshot = core.stage_snapshot(path, config, rows, expected=expected)
-        mapping = dict(zip(mapping, snapshot.data['sheets']))
-        return runtime.PendingSave(snapshot, mapping, widths, relocation, is_copy,
+        plan = core.prepare_save(path, config, rows, expected=expected)
+        mapping = dict(zip(mapping, plan.data['sheets']))
+        return runtime.PendingSave(plan, mapping, widths, relocation, is_copy,
                                    session.save_event if session else None)
 
     def save(self, path, args):
         session = runtime.get_session(self.doc)
-        if session and session.pending:
-            session.confirm_previous_export()
         if session and (session.pending or (session.busy and not session.relocation)):
             raise core.ConflictError('Предыдущее сохранение ещё не завершено.')
         previous_busy = session.busy if session else False
@@ -196,24 +189,23 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         operation = None
         try:
             operation = self._prepare(path, session, args)
-            snapshot = operation.snapshot
-            raw = core.encode(snapshot.data)
+            plan = operation.plan
             if self.cancelled:
                 raise cells.Cancelled()
             if session is None:
                 session = runtime.Session(self.ctx, self.doc)
-            snapshot.install()
             stream = args.get('OutputStream')
             if stream:
-                stream.writeBytes(uno.ByteSequence(raw))
+                plan.check()
+                stream.writeBytes(uno.ByteSequence(plan.raw))
                 stream.flush()
             else:
-                core.atomic_write(path, raw)
+                plan.write_manifest()
             session.pending = operation
             return True
         except Exception:
             if operation:
-                operation.snapshot.abort()
+                operation.plan.close()
             raise
         finally:
             if session:

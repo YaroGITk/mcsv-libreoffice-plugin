@@ -203,6 +203,36 @@ class CalcSessionTests(unittest.TestCase):
         self.assert_export(other, {"Shared": [[""], [""]]})
         doc.close(True)
 
+    def test_open_and_edit_only_the_changed_csv(self):
+        folder = self.folder / "book"
+        root = folder / ".mcsv" / "book.mcsv"
+        root.mkdir(parents=True)
+        path = folder / "book.mcsv"
+        entries = [dict(name=name, file=name + ".csv", delimiter=";", encoding="utf-8")
+                   for name in ("First", "Second")]
+        data = dict(format="mcsv", version=2, default_delimiter=";", sheets=entries,
+                    data_directory=path.name, saved_at="2025-12-01")
+        path.write_bytes(json.dumps(data).encode("utf-8"))
+        (root / "First.csv").write_bytes(b"original;001\r\n")
+        (root / "Second.csv").write_bytes(b'"unchanged";"001"\n')
+
+        def contents():
+            return {p: p.read_bytes() for p in folder.rglob("*")
+                    if p.is_file() and not p.name.startswith(".~lock")}
+
+        expected = contents()
+        for value in (None, "first edit", "second edit"):
+            doc = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
+            self.assertIsNotNone(doc)
+            self.assertEqual(contents(), expected)
+            if value:
+                doc.Sheets.getByIndex(0).getCellByPosition(0, 0).String = value
+                doc.store()
+                expected[root / "First.csv"] = (value + ";001\r\n").encode("utf-8")
+            doc.close(True)
+            self.assertEqual(contents(), expected)
+            self.assertEqual(set(root.parent.iterdir()), {root})
+
     def test_old_cp1251_and_ragged_rows_survive_in_place_save(self):
         uid, sid = uuid.uuid4().hex, uuid.uuid4().hex
         folder = self.folder / "legacy"

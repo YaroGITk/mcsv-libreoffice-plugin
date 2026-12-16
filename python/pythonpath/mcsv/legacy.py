@@ -2,6 +2,7 @@
 import codecs
 import os
 import re
+import shutil
 import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
@@ -115,14 +116,19 @@ def csv_path(manifest, data, item):
     return target
 
 
-def atomic_write(path, raw):
+def atomic_write(path, raw, *, before_replace=None):
     path = Path(path)
-    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    fd, tmp = tempfile.mkstemp(prefix=".mcsv-write-", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as f:
-            f.write(raw)
+            if isinstance(raw, bytes):
+                f.write(raw)
+            else:
+                shutil.copyfileobj(raw, f)
             f.flush()
             os.fsync(f.fileno())
+        if before_replace:
+            before_replace(path)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):

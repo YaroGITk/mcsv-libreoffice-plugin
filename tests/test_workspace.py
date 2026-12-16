@@ -1,4 +1,3 @@
-import json
 import sys
 import tempfile
 import unittest
@@ -54,20 +53,21 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(list(root.iterdir()), [foreign])
         self.assertEqual(foreign.read_bytes(), b"private")
 
-    def test_interrupted_save_recovers_without_an_archive(self):
+    def test_preparing_a_save_never_creates_archives_or_replaces_csv(self):
         rows = [[["original"]], []]
         saved = core.save_workspace(self.path, self.config, rows)
-        snapshot = core.stage_snapshot(self.path, saved, [[["changed"]], []])
-        snapshot.install()
-        snapshot.release()
-        journal = json.loads(snapshot.journal.read_text(encoding="utf-8"))
-        self.assertNotIn("backup", journal)
-        journal["backup"] = "123.zip"
-        snapshot.journal.write_text(json.dumps(journal), encoding="utf-8")
+        before = set(self.path.parent.rglob("*"))
+        plan = core.prepare_save(self.path, saved, [[["changed"]], []])
+        try:
+            self.assertEqual(core.read_workspace(self.path), (saved, rows))
+            self.assertEqual(set(plan.files), {"Public.csv"})
+            extra = set(self.path.parent.rglob("*")) - before
+            locks = self.path.parent / ".mcsv" / ".locks"
+            self.assertEqual(extra, {locks, locks / "example.mcsv.lock"})
+        finally:
+            plan.close()
         self.assertEqual(core.read_workspace(self.path), (saved, rows))
-        self.assertFalse(snapshot.journal.exists())
-        self.assertFalse(snapshot.old.exists())
-        self.assertFalse((self.path.parent / ".mcsv" / ".backups").exists())
+        self.assertEqual(set(self.path.parent.rglob("*")), before)
 
     def test_older_manifest_with_hidden_sheets_can_still_be_read(self):
         saved = core.save_workspace(self.path, self.config, [[["old"]], [["draft"]]])

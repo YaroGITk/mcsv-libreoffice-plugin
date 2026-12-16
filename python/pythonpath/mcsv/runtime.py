@@ -147,7 +147,7 @@ def hidden(doc):
 
 @dataclass
 class PendingSave:
-    snapshot: core.Snapshot
+    plan: core.PreparedSave
     mapping: dict
     widths: dict
     relocation: object
@@ -289,13 +289,13 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         core.complete_relocation(source, source_config, source_baseline, target, self.baseline)
 
     def _committed(self, operation):
-        snapshot = operation.snapshot
-        snapshot.finish()
-        if not self.doc.URL or not core.same_path(local_path(self.doc.URL), snapshot.path):
+        plan = operation.plan
+        plan.finish()
+        if not self.doc.URL or not core.same_path(local_path(self.doc.URL), plan.path):
             return  # storeToURL exports a copy, leaving the source session untouched.
-        self.path, self.config = str(snapshot.path), snapshot.data
+        self.path, self.config = str(plan.path), plan.data
         self.mapping, self.widths = operation.mapping, operation.widths
-        self.baseline = snapshot.saved_baseline
+        self.baseline = plan.saved_baseline
         try:
             sync_properties(self.doc, self.config)
         except Exception:
@@ -307,20 +307,6 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             self.queued = True
             self.async_service.addCallback(self, None)
 
-    def confirm_previous_export(self):
-        """Resolve a missing copy event only if the on-disk commit is verifiable."""
-        operation = self.pending
-        if operation is None or self.busy:
-            return
-        snapshot = operation.snapshot
-        if (operation.event in (None, "OnSaveTo") and operation.reload
-                and (not self.doc.URL or not core.same_path(local_path(self.doc.URL), snapshot.path))
-                and core.peek_manifest(snapshot.path) == snapshot.data):
-            try:
-                snapshot.finish()
-            finally:
-                self.pending = None
-
     def documentEventOccured(self, event):
         if self.disposed:
             return
@@ -330,7 +316,6 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             self.modified(event)
             return
         if name in ("OnSave", "OnSaveAs", "OnSaveTo"):
-            self.confirm_previous_export()
             if self.pending is None:
                 self.save_event = name
             return
@@ -348,11 +333,17 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             if name.endswith("Done"):
                 self._committed(operation)
             else:
-                operation.snapshot.abort()
+                operation.plan.close()
         except Exception as exc:
             LOG.exception("Could not finalize MCSV operation")
+            if name.endswith("Done"):
+                try:
+                    if self.doc.URL and core.same_path(local_path(self.doc.URL), operation.plan.path):
+                        self.doc.setModified(True)
+                except Exception:
+                    LOG.exception("Could not mark the document as modified")
             if not hidden(self.doc):
-                ui.message(self.ctx, "Не удалось подтвердить сохранение. Проверьте набор.\n"
+                ui.message(self.ctx, "Сохранение не подтверждено. Проверьте .mcsv и CSV перед коммитом.\n"
                            + str(exc), self.parent())
         finally:
             self.pending = None
@@ -361,10 +352,9 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         self.disposed = True
         if self.pending:
             try:
-                # abort also recognizes a manifest already committed by LibreOffice.
-                self.pending.snapshot.abort()
+                self.pending.plan.close()
             except Exception:
-                LOG.exception("Deferred save recovery failed")
+                LOG.exception("Could not close pending CSV streams")
             finally:
                 self.pending = None
         if self in SESSIONS:

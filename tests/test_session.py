@@ -73,12 +73,12 @@ class SessionTests(unittest.TestCase):
     def test_ignore_wrong_operation_and_finalize_once(self):
         session = self.session()
         self.event(session, "OnSave")
-        snapshot = Mock()
-        snapshot.path = self.path
-        snapshot.data = self.config
-        session.pending = runtime.PendingSave(snapshot, {}, {}, None, False, session.save_event)
+        plan = Mock()
+        plan.path = self.path
+        plan.data = self.config
+        session.pending = runtime.PendingSave(plan, {}, {}, None, False, session.save_event)
         self.event(session, "OnSaveToDone")
-        snapshot.finish.assert_not_called()
+        plan.finish.assert_not_called()
         with self.assertRaises(core.ConflictError):
             f = MCSVFilter(self.ctx)
             f.setSourceDocument(self.doc)
@@ -86,15 +86,15 @@ class SessionTests(unittest.TestCase):
         with patch.object(runtime, "sync_properties"):
             self.event(session, "OnSaveDone")
             self.event(session, "OnSaveDone")
-        snapshot.finish.assert_called_once()
+        plan.finish.assert_called_once()
         self.assertIsNone(session.pending)
 
     def test_failure_releases_pending_and_does_not_prompt_in_background(self):
         session = self.session()
-        for event, method in (("OnSaveFailed", "abort"), ("OnSaveDone", "finish")):
-            snapshot = Mock()
-            getattr(snapshot, method).side_effect = OSError("failed")
-            session.pending = runtime.PendingSave(snapshot, {}, {}, None, False, "OnSave")
+        for event, method in (("OnSaveFailed", "close"), ("OnSaveDone", "finish")):
+            plan = Mock()
+            getattr(plan, method).side_effect = OSError("failed")
+            session.pending = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
             with patch.object(ui, "message") as message, self.assertLogs("mcsv", "ERROR"):
                 self.event(session, event)
                 message.assert_not_called()
@@ -105,39 +105,80 @@ class SessionTests(unittest.TestCase):
         session = self.session()
         for event in ("OnCopyTo", "OnSaveTo", "OnCopyTo"):
             self.event(session, event)
-            snapshot = core.stage_snapshot(self.path, self.config, [[[event]]])
-            snapshot.install()
-            core.atomic_write(self.path, core.encode(snapshot.data))
-            session.pending = runtime.PendingSave(snapshot, {}, {}, None, True, session.save_event)
+            plan = core.prepare_save(self.path, self.config, [[[event]]])
+            plan.write_manifest()
+            session.pending = runtime.PendingSave(plan, {}, {}, None, True, session.save_event)
             self.event(session, event + "Done")
             self.assertIsNone(session.pending)
-            self.assertIsNone(snapshot.lease)
-            self.assertFalse(snapshot.journal.exists())
+            self.assertIsNone(plan.lease)
+            self.assertFalse(plan.files)
 
-    def test_confirm_untitled_export_before_next_operation(self):
+    def test_next_save_never_publishes_an_unconfirmed_export(self):
         self.doc.URL = ""
         session = self.session()
-        snapshot = core.stage_snapshot(self.path, self.config, [[["updated"]]])
-        snapshot.install()
-        session.pending = runtime.PendingSave(snapshot, {}, {}, None, True, None)
-        session.confirm_previous_export()
-        self.assertIsNotNone(session.pending)
-        core.atomic_write(self.path, core.encode(snapshot.data))
+        plan = core.prepare_save(self.path, self.config, [[["updated"]]])
+        session.pending = runtime.PendingSave(plan, {}, {}, None, True, None)
         self.event(session, "OnSaveTo")
+        exporter = MCSVFilter(self.ctx)
+        exporter.setSourceDocument(self.doc)
+        with self.assertRaises(core.ConflictError):
+            exporter.save(str(self.path), {"Hidden": True})
+        self.assertIs(session.pending.plan, plan)
+        self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
+
+    def test_csv_error_marks_current_document_modified(self):
+        session = self.session()
+        plan = core.prepare_save(self.path, self.config, [[["updated"]]])
+        session.pending = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
+        with patch.object(core, "atomic_write", side_effect=OSError("disk full")), \
+                self.assertLogs("mcsv", "ERROR"):
+            self.event(session, "OnSaveDone")
+        self.doc.setModified.assert_called_with(True)
         self.assertIsNone(session.pending)
-        self.assertFalse(snapshot.journal.exists())
-        self.assertEqual(core.read_workspace(self.path)[1], [[["updated"]]])
+        self.assertIsNone(plan.lease)
+        self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
+
+    def test_calc_output_failure_keeps_old_csv_and_releases_lock(self):
+        session = self.session()
+        exporter = MCSVFilter(self.ctx)
+        exporter.setSourceDocument(self.doc)
+        output = Mock()
+        output.flush.side_effect = OSError("cancelled")
+        plan = core.prepare_save(self.path, self.config, [[["changed"]]])
+        operation = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
+        with patch.object(exporter, "_prepare", return_value=operation), self.assertRaises(OSError):
+            exporter.save(str(self.path), {"OutputStream": output})
+        output.writeBytes.assert_called_once()
+        self.assertIsNone(session.pending)
+        self.assertFalse(session.busy)
+        self.assertIsNone(plan.lease)
+        self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
+
+    def test_open_empty_has_no_side_effects(self):
+        path = self.folder / "empty" / "empty.mcsv"
+        path.parent.mkdir()
+        path.touch()
+        self.doc.URL = "file:" + str(path)
+        self.doc.Sheets.getElementNames.return_value = ("Default",)
+        loader = MCSVFilter(self.ctx)
+        loader.setTargetDocument(self.doc)
+        with patch.object(runtime, "sync_properties"), patch.object(runtime, "code_name", return_value="id"):
+            self.assertTrue(loader.load(str(path), {"ReadOnly": True}))
+        session = runtime.get_session(self.doc)
+        self.assertIsNone(session.relocate_to)
+        self.assertEqual(path.read_bytes(), b"")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertEqual(session.config["sheets"], [core.new_sheet()])
 
     def test_dispose_before_done(self):
         session = self.session()
-        snapshot = core.stage_snapshot(self.path, self.config, [[["edited"]]])
-        snapshot.install()
-        session.pending = runtime.PendingSave(snapshot, {}, {}, None, False, "OnSave")
+        plan = core.prepare_save(self.path, self.config, [[["edited"]]])
+        session.pending = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
         session.disposing(None)
         session.disposing(None)
         self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
-        self.assertFalse(snapshot.stage.exists())
-        self.assertFalse(snapshot.journal.exists())
+        self.assertIsNone(plan.lease)
+        self.assertFalse(plan.files)
         self.assertIsNone(runtime.get_session(self.doc))
 
     def test_relocation_uses_committed_bytes(self):
@@ -230,12 +271,11 @@ class SessionTests(unittest.TestCase):
         focus.disposing(None)
         self.assertIsNone(focus.dialog)
 
-    def test_failed_copy_event_rolls_back(self):
+    def test_failed_copy_event_discards_pending_bytes(self):
         session = self.session()
         self.event(session, "OnCopyTo")
-        snapshot = core.stage_snapshot(self.path, self.config, [[["discard"]]])
-        snapshot.install()
-        session.pending = runtime.PendingSave(snapshot, {}, {}, None, True, session.save_event)
+        plan = core.prepare_save(self.path, self.config, [[["discard"]]])
+        session.pending = runtime.PendingSave(plan, {}, {}, None, True, session.save_event)
         self.event(session, "OnCopyToFailed")
         self.assertIsNone(session.pending)
         self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])

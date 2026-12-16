@@ -1,13 +1,13 @@
-import copy
+import codecs
 import csv
 import hashlib
 import json
 import os
 import re
-import threading
 import shutil
+import tempfile
+import threading
 import unicodedata
-from datetime import datetime, timezone
 from pathlib import Path
 
 from . import legacy
@@ -16,11 +16,11 @@ from .legacy import (
     FormatError,
     atomic_write,
     hide_data_directory,
-    new_id,
     validate_delimiter,
     validate_name,
 )
 
+new_id = legacy.new_id
 MAX_MANIFEST_BYTES = legacy.MAX_MANIFEST_BYTES
 VERSION = 2
 MAX_FIELD_CHARS = 8 * 1024 * 1024
@@ -56,20 +56,27 @@ def filename(name):
     return value + ".csv"
 
 
-def normalize(config):
-    result = new_config()
+def normalize(config, previous=None):
+    existing = previous if previous and previous["version"] == 2 else {}
+    known = {filename_key(item["name"]): item for item in existing.get("sheets", [])}
+    reserved = {filename_key(item["file"]) for item in known.values()}
+    result = dict(existing, **new_config())
     result["default_delimiter"] = default_delimiter(config)
     if "data_directory" in config:
         result["data_directory"] = config["data_directory"]
     used = set()
     for old in config["sheets"]:
-        entry = new_sheet(old["name"], old["delimiter"])
+        prior = known.get(filename_key(old["name"]))
+        entry = dict(prior or {})
+        entry.update(new_sheet(old["name"], old["delimiter"]))
+        if entry.get("visible") is False:
+            entry.pop("visible")
         entry["encoding"] = old["encoding"]
         if "visible" in old:
             entry["visible"] = old["visible"]
-        base = filename(old["name"])
+        base = prior["file"] if prior else filename(old["name"])
         candidate, index = base, 2
-        while filename_key(candidate) in used:
+        while filename_key(candidate) in used or (not prior and filename_key(candidate) in reserved):
             candidate = base[:-4] + "-" + str(index) + ".csv"
             index += 1
         entry["file"] = candidate
@@ -174,12 +181,16 @@ def data_root(path, data=None):
     return root
 
 
-def file_digest(path):
+def stream_digest(stream):
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        h.update(chunk)
     return h.hexdigest()
+
+
+def file_digest(path):
+    with open(path, "rb") as stream:
+        return stream_digest(stream)
 
 
 def same_path(left, right):
@@ -221,7 +232,7 @@ def _fingerprint(path, data, raw):
             file = csv_path(path, data, item)
             result["csv:" + item["file"]] = file_digest(file) if file.is_file() else None
         entries = []
-    result.update(directory_digests(data_root(path, data), entries))
+    result.update(directory_digests(data_root(path, data or {}), entries))
     return result
 
 
@@ -234,10 +245,10 @@ def fingerprint(path, data=None):
     return _fingerprint(path, data, raw)
 
 
-def read_state(path, read_only=False):
-    recover(path, read_only=read_only)
+def read_state(path):
     raw = manifest_bytes(path)
     config = decode(raw)
+    _check_legacy_state(data_root(path, config or {}))
     return config, _fingerprint(path, config, raw)
 
 
@@ -293,162 +304,165 @@ def csv_path(path, data, item):
     return target
 
 
-def read_manifest(path, read_only=False):
-    recover(path, read_only=read_only)
-    return decode(manifest_bytes(path))
+def read_manifest(path):
+    data = decode(manifest_bytes(path))
+    _check_legacy_state(data_root(path, data or {}))
+    return data
 
 
 def read_workspace(path, data=None):
     if data is None:
         data = read_manifest(path)
     else:
-        recover(path)
         validate(data)
+        _check_legacy_state(data_root(path, data or {}))
     if data is None:
         return None, []
     return data, [list(iter_sheet(csv_path(path, data, item), item)) for item in data["sheets"]]
 
 
-def _verify_directory(folder, data, baseline=None):
-    if not folder.is_dir() or folder.is_symlink():
-        raise ConflictError("Отсутствует каталог с данными. Сохранение остановлено.")
-    entries = data["sheets"] if data and data["version"] == 2 else []
-    actual = directory_digests(folder, entries)
-    if any(k.startswith("extra:") or not v for k, v in actual.items()):
-        raise ConflictError("Неполный или изменённый набор CSV. Файлы оставлены на месте.")
-    if baseline is not None and any(baseline.get(k) != v for k, v in actual.items()):
-        raise ConflictError("Контрольная сумма CSV изменилась. Файлы оставлены на месте.")
-
-
-def _discard(folder, data):
-    """Remove only the files owned by this transaction, never an arbitrary tree."""
-    if not folder.exists():
-        return
-    entries = data["sheets"] if data and data["version"] == 2 else []
-    known = {i["file"] for i in entries}
-    files = list(folder.iterdir())
-    if folder.is_symlink() or any(
-        p.name not in known or p.is_symlink() or not p.is_file() for p in files
-    ):
-        raise ConflictError("Не удалось безопасно очистить временную папку.")
-    for file in files:
-        file.unlink()
-    folder.rmdir()
-
-
-def _journal(root):
-    return root.parent / (".txn-" + root.name + ".json")
+def _check_legacy_state(root):
+    # Never parse, replay or remove files left by an interrupted older version.
+    if os.path.lexists(root.parent / (".txn-" + root.name + ".json")):
+        raise ConflictError(
+            "Найдено незавершённое сохранение старой версии. Файлы не изменены. "
+            "Проверьте комплект .mcsv и CSV или откройте целую копию из Git."
+        )
 
 
 def lock_for(root):
     return SaveLock(root.parent / ".locks" / (root.name + ".lock"))
 
 
-class Snapshot:
-    """The journal precedes staging. A committed manifest alone never authorizes deletion."""
-    def __init__(self, path, data, previous, stage, old, lease=None, baseline=None):
-        self.path = Path(path)
-        self.data = data
-        self.previous = previous
-        self.stage = Path(stage)
-        self.old = Path(old)
+def _verify_file(path, digest):
+    if path.is_symlink() or (file_digest(path) if path.exists() else None) != digest:
+        raise ConflictError("Файл изменился во время сохранения: " + path.name)
+
+
+def _remove_obsolete(root, previous, keep, baseline):
+    names = {filename_key(k): k for k in keep}
+    if previous and previous["version"] == 2:
+        for item in previous["sheets"]:
+            name = item["file"]
+            if name not in keep:
+                file = root / name
+                # Case-only renames may still refer to the same file.
+                replacement = names.get(filename_key(name))
+                if replacement and same_path(file, root / replacement):
+                    continue
+                _verify_file(file, baseline["csv:" + name])
+                file.unlink()
+
+
+def _write_csv(stream, item, rows, original=None):
+    # Older versions of Python bundled with Calc cannot wrap a spool in TextIOWrapper.
+    text = codecs.getwriter(item["encoding"])(stream)
+    writer = csv.writer(text, delimiter=item["delimiter"], lineterminator="\r\n")
+    # Comparing records preserves the original quoting and line endings for Git.
+    same = original is not None
+    try:
+        for row in _checked_rows(rows):
+            if same and next(original, None) != row:
+                same = False
+            writer.writerow(row)
+        return same and next(original, None) is None
+    finally:
+        if original is not None:
+            original.close()
+
+
+class PreparedSave:
+    """New CSV bytes live only in temporary streams until Calc confirms the JSON."""
+
+    def __init__(self, path, previous, baseline, data, lease):
+        self.path, self.previous, self.baseline = path, previous, baseline
+        self.data, self.lease = data, lease
         self.root = data_root(path, data)
-        self.journal = _journal(self.root)
-        self.lease = lease
-        self.baseline = baseline
-        self.saved_baseline = None
-        self.noop = False
-        self.preparing = True
-        self.had_root = self.root.exists()
-        self.closed = False
+        self.files = {}
+        self.raw = None
+        self.saved_baseline = {}
 
-    def release(self):
-        if self.lease:
-            self.lease.release()
-        self.lease = None
+    def add_sheet(self, item, rows, source, prior=None):
+        stream = tempfile.SpooledTemporaryFile(max_size=256 * 1024, mode="w+b")
+        name = item["file"]
+        self.files[name] = stream
+        key = "csv:" + name
+        if source:
+            path, config, expected = source
+            with csv_path(path, config, item).open("rb") as src:
+                shutil.copyfileobj(src, stream)
+        else:
+            original = None
+            if (prior and prior["delimiter"] == item["delimiter"]
+                    and prior["encoding"] == item["encoding"]):
+                original = iter_sheet(csv_path(self.path, self.previous, prior), prior)
+            if _write_csv(stream, item, rows, original):
+                self.saved_baseline[key] = self.baseline[key]
+                self.files.pop(name).close()
+                return
+        stream.seek(0)
+        digest = stream_digest(stream)
+        if source and expected.get(key) != digest:
+            raise ConflictError("Данные изменились при переносе.")
+        self.saved_baseline[key] = digest
+        if self.baseline.get(key) == digest:
+            self.files.pop(name).close()
+        else:
+            stream.seek(0)
 
-    def record(self):
-        info = {
-            "data": self.data, "previous": self.previous,
-            "stage": self.stage.name, "old": self.old.name,
-            "preparing": self.preparing, "had_root": self.had_root,
-            "baseline": self.baseline, "saved": self.saved_baseline,
-        }
-        atomic_write(self.journal, json.dumps(info, ensure_ascii=False).encode("utf-8"))
-
-    def install(self):
+    def check(self):
+        if self.lease is None:
+            raise ConflictError("Сохранение уже завершено.")
+        _check_legacy_state(self.root)
         check_unchanged(self.path, self.baseline, self.previous)
-        if self.noop:
-            return
-        self.preparing = False
-        self.record()
-        if self.root.exists():
-            os.replace(self.root, self.old)
-        os.replace(self.stage, self.root)
 
-    def abort(self):
-        if self.closed:
-            return
-        try:
-            if not self.preparing:
-                current = peek_manifest(self.path)
-                if current == self.data:
-                    self.finish()
-                    return
-                if current != self.previous:
-                    raise ConflictError("После сбоя конфигурация изменилась. Файлы сохранены.")
-                self.rollback()
-            _discard(self.stage, self.data)
-            self.journal.unlink(missing_ok=True)
-            self.closed = True
-        finally:
-            self.release()
+    def write_manifest(self):
+        self.check()
+        if self.saved_baseline["manifest"] != self.baseline["manifest"]:
+            atomic_write(self.path, self.raw, before_replace=lambda path:
+                         _verify_file(path, self.baseline["manifest"]))
 
-    def rollback(self):
-        # The rename back to stage makes both halves of rollback restartable.
-        if self.old.exists():
-            _verify_directory(self.old, self.previous, self.baseline)
-            if self.root.exists():
-                if self.stage.exists():
-                    raise ConflictError("Неоднозначное состояние каталогов после сбоя.")
-                _verify_directory(self.root, self.data, self.saved_baseline)
-                os.replace(self.root, self.stage)
-            os.replace(self.old, self.root)
-        elif self.had_root:
-            # Also covers an interrupted abort after old was already restored.
-            _verify_directory(self.root, self.previous, self.baseline)
-        elif self.root.exists():
-            if self.stage.exists() or self.saved_baseline is None:
-                raise ConflictError("Не удалось определить версию данных. Файлы сохранены.")
-            _verify_directory(self.root, self.data, self.saved_baseline)
-            os.replace(self.root, self.stage)
+    def close(self):
+        if self.lease is not None:
+            try:
+                for stream in self.files.values():
+                    stream.close()
+                self.files.clear()
+            finally:
+                self.lease.release()
+                self.lease = None
+
+    def _check_csv(self, path):
+        _verify_file(path, self.baseline.get("csv:" + path.name))
 
     def finish(self):
-        if self.closed:
+        if self.lease is None:
             return
         try:
-            if peek_manifest(self.path) != self.data:
-                raise ConflictError("Сохранение конфигурации не подтверждено. Файлы сохранены.")
-            _verify_directory(self.root, self.data, self.saved_baseline)
-            if self.path.parent.name == self.path.stem:
+            _check_legacy_state(self.root)
+            _verify_file(self.path, self.saved_baseline["manifest"])
+            data_root(self.path, self.data)  # Recheck links after Calc has saved the manifest.
+            # The manifest is already saved, but the original CSV must still match.
+            current = _fingerprint(self.path, self.previous, None)
+            if current != dict(self.baseline, manifest=None):
+                raise ConflictError("CSV изменились. Проверьте набор перед повторной записью.")
+            check_data_aliases(self.path, self.root)
+            self.root.mkdir(exist_ok=True)
+            for name, stream in self.files.items():
+                atomic_write(self.root / name, stream, before_replace=self._check_csv)
+            for item in self.data["sheets"]:
+                name = item["file"]
+                _verify_file(self.root / name, self.saved_baseline["csv:" + name])
+            _verify_file(self.path, self.saved_baseline["manifest"])
+            keep = {item["file"] for item in self.data["sheets"]}
+            _remove_obsolete(self.root, self.previous, keep, self.baseline)
+            if self.previous is None and self.path.parent.name == self.path.stem:
                 marker = self.root.parent / ".bundle"
                 if not marker.exists():
                     atomic_write(marker, b"MCSV bundle\n")
-            if self.old.exists():
-                # A crash during cleanup can leave a subset of the original files.
-                for file in self.old.iterdir():
-                    if self.baseline and (
-                        file.is_symlink() or not file.is_file()
-                        or self.baseline.get("csv:" + file.name) != file_digest(file)
-                    ):
-                        raise ConflictError("Старые CSV изменились во время записи.")
-                _discard(self.old, self.previous)
-            _discard(self.stage, self.data)
-            self.journal.unlink(missing_ok=True)
-            self.closed = True
             cleanup_legacy(self.path, self.previous, self.baseline)
         finally:
-            self.release()
+            self.close()
 
 
 def cleanup_legacy(path, previous, baseline):
@@ -478,51 +492,6 @@ def cleanup_legacy(path, previous, baseline):
         return
 
 
-def recover(path, lease=None, read_only=False):
-    root = data_root(path)
-    journal = _journal(root)
-    if journal.is_symlink():
-        raise FormatError("Недопустимый журнал сохранения.")
-    if not journal.exists():
-        return
-    if read_only:
-        raise ConflictError("Требуется восстановление набора. Откройте его с правом записи.")
-    if lease is None:
-        lock = lock_for(root)
-        try:
-            return recover(path, lease=lock)
-        finally:
-            lock.release()
-    try:
-        info = json.loads(journal.read_text(encoding="utf-8"))
-        data = validate(info["data"])
-        previous = info["previous"]
-        if previous is not None:
-            validate(previous)
-        if data["version"] != 2 or data_root(path, data) != root or (
-            previous and data_root(path, previous) != root
-        ):
-            raise FormatError("Журнал ссылается на другой каталог данных.")
-        for key, suffix in (("stage", "-new-"), ("old", "-old-")):
-            value = info[key]
-            prefix = "." + root.name + suffix
-            if not re.fullmatch(re.escape(prefix) + "[a-f0-9]{32}", value):
-                raise FormatError("Повреждён журнал сохранения.")
-            if (root.parent / value).is_symlink():
-                raise FormatError("Недопустимая ссылка в журнале.")
-        s = Snapshot(path, data, previous, root.parent / info["stage"],
-                     root.parent / info["old"], baseline=info.get("baseline"))
-        s.saved_baseline = info.get("saved")
-        s.preparing = info.get("preparing", False)
-        s.had_root = info.get("had_root", bool(previous and previous["version"] == 2))
-    except (KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise FormatError("Повреждён журнал сохранения.") from exc
-    if not s.preparing and peek_manifest(path) == s.data:
-        s.finish()
-    else:
-        s.abort()
-
-
 def _checked_rows(rows):
     for row in rows:
         if any(isinstance(value, str) and len(value) > MAX_FIELD_CHARS for value in row):
@@ -530,113 +499,66 @@ def _checked_rows(rows):
         yield row
 
 
-def _stage_files(snapshot, rows_by_sheet, source):
-    snapshot.record()
-    snapshot.stage.mkdir()
-    digests = {}
-    for index, item in enumerate(snapshot.data["sheets"]):
-        target = snapshot.stage / item["file"]
-        if source is not None:
-            source_path, config, expected = source
-            original = csv_path(source_path, config, config["sheets"][index])
-            with original.open("rb") as src, target.open("xb") as dst:
-                shutil.copyfileobj(src, dst)
-                dst.flush()
-                os.fsync(dst.fileno())
-        else:
-            with target.open("x", encoding=item["encoding"], newline="") as stream:
-                writer = csv.writer(stream, delimiter=item["delimiter"], lineterminator="\r\n")
-                writer.writerows(_checked_rows(rows_by_sheet[index]))
-                stream.flush()
-                os.fsync(stream.fileno())
-        key = "csv:" + item["file"]
-        digests[key] = file_digest(target)
-        if source is not None and expected.get(key) != digests[key]:
-            raise ConflictError("Данные изменились при переносе.")
-    return digests
+def _save_target(path, root, expected):
+    raw = manifest_bytes(path) if path.exists() else None
+    previous = decode(raw) if raw is not None else None
+    if data_root(path, previous or {}) != root:
+        raise ConflictError("Каталог данных изменён во время начала сохранения.")
+    baseline = _fingerprint(path, previous, raw)
+    if expected is not None and baseline != expected:
+        raise ConflictError("Набор изменён извне. Сохраните изменения под новым именем.")
+    if any(k.startswith("extra:") or (k.startswith("csv:") and v is None)
+           for k, v in baseline.items()):
+        raise ConflictError("Проверьте отсутствующие или посторонние CSV в папке набора.")
+    check_data_aliases(path, root)
+    hide_data_directory(root.parent)
+    if root.exists() and (not root.is_dir() or not os.access(root, os.W_OK)):
+        raise ConflictError("Нет доступа к каталогу CSV для записи.")
+    return raw, previous, baseline
 
 
-def _prepare(snapshot, rows_by_sheet, source):
-    data = snapshot.data
-    previous = snapshot.previous
-    digests = _stage_files(snapshot, rows_by_sheet, source)
-    comparable = dict(previous or {})
-    comparable.pop("saved_at", None)
-    if comparable == data and all(snapshot.baseline.get(k) == v for k, v in digests.items()):
-        snapshot.data = copy.deepcopy(previous)
-        snapshot.noop = True
-        _discard(snapshot.stage, data)
-        snapshot.journal.unlink()
-    else:
-        data["saved_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-    snapshot.saved_baseline = dict(digests, manifest=hashlib.sha256(encode(snapshot.data)).hexdigest())
-    check_unchanged(snapshot.path, snapshot.baseline, previous)
-
-
-def stage_snapshot(path, config, rows_by_sheet, expected=None, *, source=None):
+def prepare_save(path, config, rows_by_sheet, expected=None, *, source=None):
     path = Path(path).absolute()
     if path.is_symlink():
         raise ConflictError("Выберите сам файл набора вместо ссылки.")
     root = data_root(path)
+    _check_legacy_state(root)
     lease = lock_for(root)
-    snapshot = None
+    plan = None
     try:
-        recover(path, lease=lease)
-        raw = manifest_bytes(path) if path.exists() else None
-        previous = decode(raw) if raw is not None else None
-        if data_root(path, previous) != root:
-            raise ConflictError("Каталог данных изменён во время начала сохранения.")
-        if expected is not None:
-            baseline = dict(expected)
-            check_unchanged(path, baseline, previous)
-            if baseline.get("manifest") != (hashlib.sha256(raw).hexdigest() if raw is not None else None):
-                raise ConflictError("Конфигурация изменилась во время сохранения.")
-        else:
-            baseline = _fingerprint(path, previous, raw)
-        if any(key.startswith("extra:") for key in baseline):
-            raise ConflictError("В каталоге CSV есть посторонние файлы. Выберите новое имя набора.")
-        data = normalize(config)
+        raw, previous, baseline = _save_target(path, root, expected)
+        # A new export must never inherit the previous destination's metadata.
+        origin = previous if expected is not None or config == previous else None
+        data = normalize(config, source[1] if source else origin)
         data["data_directory"] = root.name
         validate(data)
-        if source is None and len(data["sheets"]) != len(rows_by_sheet):
+        if not source and len(data["sheets"]) != len(rows_by_sheet):
             raise FormatError("Количество листов не совпадает.")
-        check_data_aliases(path, root)
-        hide_data_directory(root.parent)
-        stage = root.parent / ("." + root.name + "-new-" + new_id())
-        old = root.parent / ("." + root.name + "-old-" + new_id())
-        snapshot = Snapshot(path, data, previous, stage, old, lease, baseline)
-        _prepare(snapshot, rows_by_sheet, source)
-        return snapshot
+        plan = PreparedSave(path, previous, baseline, data, lease)
+        existing = {s["file"]: s for s in (origin or {}).get("sheets", [])}
+        for index, item in enumerate(data["sheets"]):
+            rows = None if source else rows_by_sheet[index]
+            plan.add_sheet(item, rows, source, existing.get(item["file"]))
+        # Keep the exact existing JSON for a data-only edit, including its formatting.
+        plan.raw = raw if data == previous else encode(data)
+        plan.saved_baseline["manifest"] = hashlib.sha256(plan.raw).hexdigest()
+        return plan
     except BaseException:
-        if snapshot:
-            snapshot.abort()
+        if plan is not None:
+            plan.close()
         else:
             lease.release()
         raise
 
 
 def save_workspace(path, config, rows, expected=None):
-    snapshot = stage_snapshot(path, config, rows, expected)
+    plan = prepare_save(path, config, rows, expected)
     try:
-        snapshot.install()
-        atomic_write(path, encode(snapshot.data))
-    except BaseException:
-        snapshot.abort()
-        raise
-    snapshot.finish()
-    return snapshot.data
-
-
-def initialize_empty(path):
-    recover(path)
-    raw = manifest_bytes(path)
-    if decode(raw) is not None:
-        raise FormatError("Конфигурация уже существует.")
-    expected = fingerprint(path)
-    expected["manifest"] = hashlib.sha256(raw).hexdigest()
-    data = new_config()
-    data["sheets"] = [new_sheet()]
-    return save_workspace(path, data, [[]], expected=expected)
+        plan.write_manifest()
+        plan.finish()
+        return plan.data
+    finally:
+        plan.close()
 
 
 def bundle_path(path):
@@ -703,8 +625,11 @@ def complete_relocation(source, config, baseline, target, target_baseline):
                     or default_delimiter(config) != default_delimiter(target_config)
                     or any(target_baseline.get(k) != v for k, v in baseline.items() if k != "manifest")):
                 raise ConflictError("Данные копии отличаются. Исходный набор сохранён.")
+            _check_legacy_state(source_root)
+            _remove_obsolete(source_root, config, set(), baseline)
+            source_root.rmdir()
+            _verify_file(Path(source), baseline["manifest"])
             Path(source).unlink()
-            _discard(source_root, config)
         finally:
             target_lock.release()
     finally:

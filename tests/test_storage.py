@@ -22,105 +22,175 @@ class StorageTests(unittest.TestCase):
         self.d = core.save_workspace(self.p, self.cfg, [[["original"]]])
         self.csv = core.data_root(self.p) / "Лист.csv"
 
-    def prepare(self):
-        snapshot = core.stage_snapshot(self.p, self.d, [[["edited"]]])
-        self.addCleanup(snapshot.release)
-        return snapshot
+    def tree(self):
+        return {p.relative_to(self.folder): p.read_bytes() if p.is_file() else None
+                for p in self.folder.rglob("*")}
 
-    def test_repeat_interrupted_rollback(self):
-        s = self.prepare()
-        s.install()
-        unlink = Path.unlink
-
-        def interrupt(path, *args, **kwargs):
-            if path == s.journal:
-                raise OSError("interrupted")
-            return unlink(path, *args, **kwargs)
-
-        with patch.object(Path, "unlink", interrupt), self.assertRaises(OSError):
-            s.abort()
-        self.assertTrue(s.journal.exists())
-        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
-        core.recover(self.p)
-        core.recover(self.p)
-        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
-        self.assertFalse(s.journal.exists())
-
-    def test_missing_or_corrupt_new_csv_keeps_last_complete_version(self):
-        s = self.prepare()
-        s.install()
-        self.p.write_bytes(core.encode(s.data))
-        s.release()
-        for content in (None, b"truncated"):
-            if content is None:
-                self.csv.unlink()
-            else:
-                self.csv.write_bytes(content)
+    def test_legacy_journal_never_replayed_or_deleted(self):
+        hidden = self.csv.parent.parent
+        old = hidden / ".book.mcsv-old-a"
+        old.mkdir()
+        (old / self.csv.name).write_bytes(b"only good copy")
+        self.csv.write_bytes(b"")
+        journal = hidden / ".txn-book.mcsv.json"
+        for contents in (b"{", b'{"stage":".book.mcsv-new-a","old":".book.mcsv-old-a"}'):
+            journal.write_bytes(contents)
+            before = self.tree()
+            for read in (core.read_manifest, core.read_state, core.read_workspace):
+                with self.assertRaises(core.ConflictError):
+                    read(self.p)
             with self.assertRaises(core.ConflictError):
-                core.recover(self.p)
-            self.assertEqual((s.old / self.csv.name).read_text(encoding="utf-8").strip(), "original")
-            self.assertTrue(s.journal.exists())
+                core.save_workspace(self.p, self.d, [[["mine"]]])
+            self.assertEqual(before, self.tree())
 
-    def test_interrupted_prepare_and_noop(self):
-        for value in ("edited", "original"):
-            s = core.stage_snapshot(self.p, self.d, [[[value]]])
-            s.release()
-            core.recover(self.p)
-            self.assertFalse(s.stage.exists())
-            self.assertFalse(s.journal.exists())
-            self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
+    def test_unrelated_legacy_artifacts_are_left_alone(self):
+        unrelated = self.csv.parent.parent / ".txn-other.mcsv.json"
+        unrelated.write_bytes(b"foreign")
+        core.save_workspace(self.p, self.d, [[["mine"]]])
+        self.assertEqual(unrelated.read_bytes(), b"foreign")
+        self.assertEqual(core.read_workspace(self.p)[1], [[["mine"]]])
 
-    def test_read_only_will_not_recover_or_initialize(self):
-        s = self.prepare()
-        s.install()
-        s.release()
+    def test_unchanged_save_skips_all_replacements(self):
+        with patch.object(core, "atomic_write", side_effect=AssertionError("unexpected write")):
+            core.save_workspace(self.p, *core.read_workspace(self.p))
+
+    def test_one_edit_keeps_manifest_bytes_custom_names_and_other_csv(self):
+        self.d["sheets"].append(core.new_sheet("Two"))
+        data = core.save_workspace(self.p, self.d, [[["original"]], [["two"]]])
+        data["sheets"][0]["file"] = "custom.csv"
+        data["saved_at"] = "2025-01-01"
+        custom = self.csv.with_name("custom.csv")
+        self.csv.rename(custom)
+        self.p.write_text(json.dumps(data), encoding="utf-8")
+        before = self.tree()
+        with patch.object(core, "atomic_write", wraps=core.atomic_write) as write:
+            core.save_workspace(self.p, self.d, [[["edit"]], [["two"]]], core.fingerprint(self.p))
+        self.assertEqual([c.args[0] for c in write.call_args_list], [custom])
+        before[custom.relative_to(self.folder)] = b"edit\r\n"
+        self.assertEqual(self.tree(), before)
+
+    def test_export_never_inherits_previous_documents_private_metadata(self):
+        self.d["note"] = "PRIVATE"
+        self.d["sheets"][0]["comment"] = "PRIVATE"
+        self.p.write_bytes(core.encode(self.d))
+        core.save_workspace(self.p, self.cfg, [[["public"]]])
+        self.assertNotIn(b"PRIVATE", self.p.read_bytes())
+        self.assertEqual(core.read_workspace(self.p)[1], [[["public"]]])
+
+    def test_untouched_csv_keeps_quoting_and_lf_when_other_sheet_changes(self):
+        self.d["sheets"].append(core.new_sheet("B"))
+        core.save_workspace(self.p, self.d, [[["one"]], [["two"]]])
+        original = b'"one";"001"\n"two";"a;b"\n'
+        self.csv.write_bytes(original)
+        data, before = core.read_state(self.p)
+        _, rows = core.read_workspace(self.p, data)
+        rows[1][0][0] = "edit"
+        core.save_workspace(self.p, data, rows, before)
+        self.assertEqual(self.csv.read_bytes(), original)
+        self.assertEqual(core.read_workspace(self.p)[1], rows)
+        # A delimiter change must still rewrite the original rows.
+        data["sheets"][0]["delimiter"] = ","
+        core.save_workspace(self.p, data, rows, core.fingerprint(self.p))
+        self.assertIn(b"one,001", self.csv.read_bytes())
+        self.assertEqual(core.read_workspace(self.p)[1], rows)
+
+    def test_multiline_unicode_and_bom_written_once(self):
+        rows = [["ёж", "a;b"], ["текст\nв кавычках", "001"]]
+        for encoding in ("utf-8-sig", "utf-16", "cp1251"):
+            with self.subTest(encoding=encoding):
+                self.cfg["sheets"][0]["encoding"] = encoding
+                core.save_workspace(self.p, self.cfg, [rows])
+                self.assertEqual(self.csv.read_bytes(),
+                                 'ёж;"a;b"\r\n"текст\nв кавычках";001\r\n'.encode(encoding))
+                self.assertEqual(core.read_workspace(self.p)[1], [rows])
+
+    def test_sheet_rename_and_removal_do_not_leave_old_data(self):
+        self.d["sheets"][0]["name"] = "New"
+        data = core.save_workspace(self.p, self.d, [[["replacement"]]])
+        self.assertEqual(data["sheets"][0]["file"], "New.csv")
+        self.assertEqual(list(self.csv.parent.iterdir()), [self.csv.parent / "New.csv"])
+        self.assertEqual(core.read_workspace(self.p)[1], [[["replacement"]]])
+
+    def test_csv_replace_failure_leaves_original_and_cleans_only_own_temp(self):
+        before = self.tree()
+        with patch.object(os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            core.save_workspace(self.p, self.d, [[["edit"]]])
+        self.assertEqual(before, self.tree())
+        core.save_workspace(self.p, self.d, [[["next"]]])
+
+    def test_manifest_failure_does_not_publish_any_csv(self):
+        before = self.tree()
+        self.d["sheets"].append(core.new_sheet("Added"))
+        with patch.object(os, "replace", side_effect=OSError("denied")), self.assertRaises(OSError):
+            core.save_workspace(self.p, self.d, [[["edit"]], [["new"]]])
+        self.assertEqual(before, self.tree())
+
+    def test_late_external_changes_prevent_csv_writes(self):
+        for path in (self.p, self.csv):
+            with self.subTest(path=path):
+                old = path.read_bytes()
+                plan = core.prepare_save(self.p, self.d, [[["edit"]]])
+                plan.write_manifest()
+                path.write_bytes(b"external")
+                with self.assertRaises(core.ConflictError):
+                    plan.finish()
+                self.assertIsNone(plan.lease)
+                self.assertEqual(path.read_bytes(), b"external")
+                path.write_bytes(old)
+
+    def test_edit_during_temp_write_stops_replace(self):
+        def edit_during_write(fd):
+            self.csv.write_bytes(b"external")
+
+        with patch.object(os, "fsync", side_effect=edit_during_write), self.assertRaises(core.ConflictError):
+            core.save_workspace(self.p, self.d, [[["mine"]]])
+        self.assertEqual(self.csv.read_bytes(), b"external")
+        self.assertEqual(list(self.csv.parent.iterdir()), [self.csv])
+
+    def test_two_csv_failure_is_reported_and_obsolete_files_are_kept(self):
+        self.d["sheets"].extend([core.new_sheet("B"), core.new_sheet("C")])
+        data = core.save_workspace(self.p, self.d, [[["a"]], [["b"]], [["c"]]])
+        data["sheets"].pop()
+        write = core.atomic_write
+
+        def fail_second(path, *args, **kwargs):
+            if path.name == "B.csv":
+                raise OSError("disk full")
+            return write(path, *args, **kwargs)
+
+        with patch.object(core, "atomic_write", fail_second), self.assertRaises(OSError):
+            core.save_workspace(self.p, data, [[["A"]], [["B"]]])
+        self.assertEqual(self.csv.read_bytes(), b"A\r\n")
+        self.assertEqual(self.csv.with_name("B.csv").read_bytes(), b"b\r\n")
+        self.assertEqual(self.csv.with_name("C.csv").read_bytes(), b"c\r\n")
+        after = self.tree()
+        core.read_state(self.p)
+        self.assertEqual(after, self.tree())
+
+    def test_missing_csv_is_not_recreated(self):
+        self.csv.unlink()
+        before = self.tree()
         with self.assertRaises(core.ConflictError):
-            core.read_manifest(self.p, read_only=True)
-        self.assertTrue(s.journal.exists())
-        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "edited")
-        self.assertEqual(core.read_manifest(self.p), self.d)
-        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
+            core.save_workspace(self.p, self.d, [[["mine"]]])
+        self.assertEqual(self.tree(), before)
 
-    def test_recovery_at_each_rename(self):
-        replace = os.replace
-        for n in (1, 2):
-            s = self.prepare()
-            count = 0
+    def test_empty_manifest_read_only_then_explicit_save(self):
+        path = self.folder / "empty.mcsv"
+        path.write_bytes(b"  ")
+        before = self.tree()
+        data, baseline = core.read_state(path)
+        self.assertIsNone(data)
+        self.assertEqual(core.read_workspace(path), (None, []))
+        self.assertEqual(before, self.tree())
+        core.save_workspace(path, self.cfg, [[["first"]]], baseline)
+        self.assertEqual(core.read_workspace(path)[1], [[["first"]]])
 
-            def cut(a, b):
-                nonlocal count
-                replace(a, b)
-                if Path(b) in (s.old, s.root):
-                    count += 1
-                    if count == n:
-                        raise KeyboardInterrupt()
-
-            with patch("os.replace", side_effect=cut), self.assertRaises(KeyboardInterrupt):
-                s.install()
-            s.release()
-            core.recover(self.p)
-            core.recover(self.p)
-            self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
-            self.assertFalse(s.old.exists())
-            self.assertFalse(s.stage.exists())
-
-    def test_legacy_journal_without_digests(self):
-        s = self.prepare()
-        s.install()
-        s.release()
-        info = json.loads(s.journal.read_text(encoding="utf-8"))
-        s.journal.write_text(json.dumps({key: info[key] for key in ("stage", "old", "data", "previous")}), encoding="utf-8")
-        core.recover(self.p)
-        self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "original")
-
-    def test_foreign_file_in_staged_directory_never_deleted(self):
-        s = self.prepare()
-        s.release()
-        other = s.stage / "foreign.txt"
-        other.write_text("keep")
-        with self.assertRaises(core.ConflictError):
-            core.recover(self.p)
-        self.assertEqual(other.read_text(encoding="utf-8"), "keep")
+    def test_big_stream_released_when_discarded(self):
+        plan = core.prepare_save(self.p, self.d, [[["a" * 300000]]])
+        stream = plan.files[self.csv.name]
+        plan.close()
+        self.assertTrue(stream.closed)
+        self.assertEqual(core.read_workspace(self.p)[1], [[["original"]]])
 
     def test_external_edit_after_expected_check_not_adopted(self):
         expected = core.fingerprint(self.p)
@@ -159,7 +229,7 @@ class StorageTests(unittest.TestCase):
             core.save_workspace(p, d, [[["й"]]])
         self.assertFalse((p.parent / ".mcsv" / ".bundle").exists())
         p.touch()
-        core.initialize_empty(p)
+        core.save_workspace(p, d, [[]])
         self.assertEqual(core.bundle_path(p.with_name("other.mcsv")), p.with_name("other.mcsv"))
         self.assertEqual(core.read_workspace(p)[1], [[]])
 
@@ -258,7 +328,7 @@ class StorageTests(unittest.TestCase):
         def external_edit(raw):
             state = decode(raw)
             calls.append(1)
-            if len(calls) == 2:
+            if len(calls) == 1:
                 self.p.write_bytes(core.encode(changed))
             return state
 
@@ -269,40 +339,6 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(core.ConflictError):
             core.check_unchanged(self.p, baseline, config)
 
-    def test_partial_first_install_is_cleaned(self):
-        new = self.folder / "new.mcsv"
-        snapshot = core.stage_snapshot(new, self.cfg, [[["test"]]])
-        snapshot.install()
-        snapshot.release()
-        core.recover(new)
-        core.recover(new)
-        self.assertFalse(snapshot.root.exists())
-        self.assertFalse(snapshot.journal.exists())
-
-    def test_new_manifest_recovery_can_repeat_after_cleanup(self):
-        s = self.prepare()
-        s.install()
-        core.atomic_write(self.p, core.encode(s.data))
-        s.release()
-        (s.old / self.csv.name).unlink()
-        core.recover(self.p)
-        core.recover(self.p)
-        self.assertFalse(s.old.exists())
-        self.assertFalse(s.journal.exists())
-        self.assertEqual(core.read_workspace(self.p)[1], [[["edited"]]])
-
-    def test_broken_or_inconsistent_journal_retains_both_versions(self):
-        s = self.prepare()
-        s.install()
-        s.release()
-        info = json.loads(s.journal.read_bytes())
-        for invalid in (b"{", b"{}", json.dumps(dict(info, old="unknown")).encode()):
-            s.journal.write_bytes(invalid)
-            with self.assertRaises(core.FormatError):
-                core.recover(self.p)
-            self.assertEqual(self.csv.read_text(encoding="utf-8").strip(), "edited")
-            self.assertTrue((s.old / self.csv.name).exists())
-
     def test_legacy_unshared_upgrade_cleans_only_owned_csv(self):
         path, old = self.legacy()
         config, rows = core.read_workspace(path)
@@ -310,7 +346,7 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertEqual(core.read_workspace(path)[1], rows)
 
-    def test_cancel_during_stage_releases_lock_and_removes_only_stage(self):
+    def test_cancel_during_prepare_releases_lock_without_writing(self):
         from mcsv.cells import Cancelled
 
         def interrupted():
