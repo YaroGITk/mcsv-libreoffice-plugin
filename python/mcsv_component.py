@@ -10,6 +10,7 @@ import unohelper
 from com.sun.star.document import XFilter, XImporter, XExporter, XExtendedFilterDetection
 from com.sun.star.lang import XServiceInfo
 from mcsv import cells, core, ui, runtime
+from mcsv import session as sessions
 from mcsv.errors import error_message
 
 TYPE = 'org.csvworkspace.mcsv'
@@ -114,7 +115,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
             self.doc.unlockControllers()
         core.check_unchanged(path, baseline, None if was_empty else config)
         runtime.sync_properties(self.doc, config)
-        runtime.Session(self.ctx, self.doc, path, config, mapping, baseline, widths)
+        sessions.Session(self.ctx, self.doc, path, config, mapping, baseline, widths)
         return True
 
     def _settings(self, session, args):
@@ -159,7 +160,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
             if Path(path) != target or self.doc.isModified():
                 raise core.ConflictError('Документ изменился перед переносом.')
             plan = core.prepare_save(path, source[1], None, source=source)
-            return runtime.PendingSave(plan, session.mapping, session.widths,
+            return sessions.PendingSave(plan, session.mapping, session.widths,
                                        None, False, session.save_event)
         is_copy = not session or not core.same_path(session.path, path)
         delimiter = self._settings(session, args)
@@ -174,11 +175,11 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         expected = session.baseline if not is_copy else None
         plan = core.prepare_save(path, config, rows, expected=expected)
         mapping = dict(zip(mapping, plan.data['sheets']))
-        return runtime.PendingSave(plan, mapping, widths, relocation, is_copy,
+        return sessions.PendingSave(plan, mapping, widths, relocation, is_copy,
                                    session.save_event if session else None)
 
     def save(self, path, args):
-        session = runtime.get_session(self.doc)
+        session = sessions.get_session(self.doc)
         if session and (session.pending or (session.busy and not session.relocation)):
             raise core.ConflictError('Предыдущее сохранение ещё не завершено.')
         previous_busy = session.busy if session else False
@@ -191,7 +192,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
             if self.cancelled:
                 raise cells.Cancelled()
             if session is None:
-                session = runtime.Session(self.ctx, self.doc)
+                session = sessions.Session(self.ctx, self.doc)
             stream = args.get('OutputStream')
             if stream:
                 plan.check()

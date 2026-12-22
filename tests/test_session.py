@@ -1,4 +1,4 @@
-"""Exercise filter and event logic without requiring Python UNO on the host."""
+"""Проверки событий Calc без установленного Python UNO."""
 import logging
 import sys
 import tempfile
@@ -16,7 +16,7 @@ def interfaces(*names):
     return SimpleNamespace(**{name: type(name, (), {}) for name in names})
 
 
-# Only replace the transport during import. The real integration tests use python3-uno.
+# Подмена UNO действует только при импорте фильтра.
 with patch.dict(sys.modules, {
     "uno": SimpleNamespace(fileUrlToSystemPath=lambda url: url[5:],
                            systemPathToFileUrl=lambda path: "file:" + path,
@@ -31,6 +31,7 @@ with patch.dict(sys.modules, {
     "com.sun.star.util": interfaces("XModifyListener"),
 }):
     from mcsv_component import MCSVFilter, runtime, ui
+    from mcsv import session as sessions
 
 
 class SessionTests(unittest.TestCase):
@@ -48,15 +49,15 @@ class SessionTests(unittest.TestCase):
         self.config["sheets"] = [core.new_sheet("Sheet")]
         self.config = core.save_workspace(self.path, self.config, [[["old"]]])
         self.baseline = core.fingerprint(self.path)
-        self.start = len(runtime.SESSIONS)
+        self.start = len(sessions.SESSIONS)
         self.addCleanup(self.dispose_all)
 
     def dispose_all(self):
-        for s in runtime.SESSIONS[self.start:]:
+        for s in sessions.SESSIONS[self.start:]:
             s.disposing(None)
 
     def session(self):
-        return runtime.Session(self.ctx, self.doc, str(self.path), self.config, {}, self.baseline)
+        return sessions.Session(self.ctx, self.doc, str(self.path), self.config, {}, self.baseline)
 
     def event(self, session, name):
         session.documentEventOccured(SimpleNamespace(EventName=name, Source=self.doc))
@@ -67,7 +68,7 @@ class SessionTests(unittest.TestCase):
             self.doc.addDocumentEventListener.side_effect = RuntimeError
             with self.assertRaises(RuntimeError):
                 self.session()
-            self.assertEqual(len(runtime.SESSIONS), self.start)
+            self.assertEqual(len(sessions.SESSIONS), self.start)
         self.doc.removeModifyListener.assert_called_once()
 
     def test_ignore_wrong_operation_and_finalize_once(self):
@@ -76,7 +77,7 @@ class SessionTests(unittest.TestCase):
         plan = Mock()
         plan.path = self.path
         plan.data = self.config
-        session.pending = runtime.PendingSave(plan, {}, {}, None, False, session.save_event)
+        session.pending = sessions.PendingSave(plan, {}, {}, None, False, session.save_event)
         self.event(session, "OnSaveToDone")
         plan.finish.assert_not_called()
         with self.assertRaises(core.ConflictError):
@@ -94,7 +95,7 @@ class SessionTests(unittest.TestCase):
         for event, method in (("OnSaveFailed", "close"), ("OnSaveDone", "finish")):
             plan = Mock()
             getattr(plan, method).side_effect = OSError("failed")
-            session.pending = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
+            session.pending = sessions.PendingSave(plan, {}, {}, None, False, "OnSave")
             with patch.object(ui, "message") as message, self.assertLogs("mcsv", "ERROR"):
                 self.event(session, event)
                 message.assert_not_called()
@@ -107,7 +108,7 @@ class SessionTests(unittest.TestCase):
             self.event(session, event)
             plan = core.prepare_save(self.path, self.config, [[[event]]])
             plan.write_manifest()
-            session.pending = runtime.PendingSave(plan, {}, {}, None, True, session.save_event)
+            session.pending = sessions.PendingSave(plan, {}, {}, None, True, session.save_event)
             self.event(session, event + "Done")
             self.assertIsNone(session.pending)
             self.assertIsNone(plan.lease)
@@ -117,7 +118,7 @@ class SessionTests(unittest.TestCase):
         self.doc.URL = ""
         session = self.session()
         plan = core.prepare_save(self.path, self.config, [[["updated"]]])
-        session.pending = runtime.PendingSave(plan, {}, {}, None, True, None)
+        session.pending = sessions.PendingSave(plan, {}, {}, None, True, None)
         self.event(session, "OnSaveTo")
         exporter = MCSVFilter(self.ctx)
         exporter.setSourceDocument(self.doc)
@@ -129,7 +130,7 @@ class SessionTests(unittest.TestCase):
     def test_csv_error_marks_current_document_modified(self):
         session = self.session()
         plan = core.prepare_save(self.path, self.config, [[["updated"]]])
-        session.pending = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
+        session.pending = sessions.PendingSave(plan, {}, {}, None, False, "OnSave")
         with patch.object(save, "atomic_write", side_effect=OSError("disk full")), \
                 self.assertLogs("mcsv", "ERROR"):
             self.event(session, "OnSaveDone")
@@ -145,7 +146,7 @@ class SessionTests(unittest.TestCase):
         output = Mock()
         output.flush.side_effect = OSError("cancelled")
         plan = core.prepare_save(self.path, self.config, [[["changed"]]])
-        operation = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
+        operation = sessions.PendingSave(plan, {}, {}, None, False, "OnSave")
         with patch.object(exporter, "_prepare", return_value=operation), self.assertRaises(OSError):
             exporter.save(str(self.path), {"OutputStream": output})
         output.writeBytes.assert_called_once()
@@ -164,7 +165,7 @@ class SessionTests(unittest.TestCase):
         loader.setTargetDocument(self.doc)
         with patch.object(runtime, "sync_properties"), patch.object(runtime, "code_name", return_value="id"):
             self.assertTrue(loader.load(str(path), {"ReadOnly": True}))
-        session = runtime.get_session(self.doc)
+        session = sessions.get_session(self.doc)
         self.assertIsNone(session.relocate_to)
         self.assertEqual(path.read_bytes(), b"")
         self.assertEqual(list(path.parent.iterdir()), [path])
@@ -173,13 +174,13 @@ class SessionTests(unittest.TestCase):
     def test_dispose_before_done(self):
         session = self.session()
         plan = core.prepare_save(self.path, self.config, [[["edited"]]])
-        session.pending = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
+        session.pending = sessions.PendingSave(plan, {}, {}, None, False, "OnSave")
         session.disposing(None)
         session.disposing(None)
         self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
         self.assertIsNone(plan.lease)
         self.assertFalse(plan.files)
-        self.assertIsNone(runtime.get_session(self.doc))
+        self.assertIsNone(sessions.get_session(self.doc))
 
     def test_relocation_uses_committed_bytes(self):
         session = self.session()
@@ -254,7 +255,7 @@ class SessionTests(unittest.TestCase):
                 patch.object(ui, "workspace_settings", return_value=None):
             self.assertFalse(f.filter([SimpleNamespace(Name="URL", Value="file:" + str(target))]))
         self.assertFalse(target.exists())
-        self.assertIsNone(runtime.get_session(self.doc))
+        self.assertIsNone(sessions.get_session(self.doc))
 
     def test_dialog_cancel_and_confirm_focus(self):
         model, dialog, toolkit = Mock(), Mock(), Mock()
@@ -275,7 +276,7 @@ class SessionTests(unittest.TestCase):
         session = self.session()
         self.event(session, "OnCopyTo")
         plan = core.prepare_save(self.path, self.config, [[["discard"]]])
-        session.pending = runtime.PendingSave(plan, {}, {}, None, True, session.save_event)
+        session.pending = sessions.PendingSave(plan, {}, {}, None, True, session.save_event)
         self.event(session, "OnCopyToFailed")
         self.assertIsNone(session.pending)
         self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])

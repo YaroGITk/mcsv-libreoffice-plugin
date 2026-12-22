@@ -1,4 +1,4 @@
-"""Calc cell transfer, independent of the service registration and event loop."""
+"""Чтение и заполнение ячеек Calc с учётом видимости."""
 from array import array
 from bisect import bisect_left, bisect_right
 
@@ -39,7 +39,6 @@ def _layout(sheet, addresses, widths, is_copy):
     cols = _intervals((a.StartColumn, a.EndColumn) for a in bands)
     if rows != [(0, bottom)] or cols != [(0, right)]:
         require_copy(is_copy)
-    # A hidden cell far from A1 must not extend the visible output rectangle.
     last_row = _last(rows, 0, len(widths) - 1)
     last_col = _last(cols, 0, max(widths, default=0) - 1)
     for area in addresses:
@@ -55,8 +54,7 @@ def _layout(sheet, addresses, widths, is_copy):
 
 def _display(sheet, col, row, is_copy):
     cell = sheet.getCellByPosition(col, row)
-    # getIsMerged() is false on covered cells in Calc. Resolve the anchor even
-    # when it is empty, filtered out or in a hidden column.
+    # Только верхняя левая ячейка объединения хранит отображаемое значение.
     cursor = sheet.createCursorByRange(cell)
     cursor.collapseToMergedArea()
     bounds = cursor.RangeAddress
@@ -73,7 +71,7 @@ def sheet_rows(sheet, is_copy, widths=(), cancelled=None):
     rows, columns, bottom = _layout(sheet, addresses, widths, is_copy)
     if not columns:
         return
-    # Sweep only occupied rectangles. Empty CSV fields require no UNO calls.
+    # Не обращаемся к UNO для каждой пустой ячейки.
     pending = sorted(addresses, key=lambda area: area.StartRow, reverse=True)
     active = {}
     for start, end in rows:
@@ -101,7 +99,7 @@ def sheet_rows(sheet, is_copy, widths=(), cancelled=None):
 
 
 def fill_sheet(sheet, rows, cancelled=None):
-    """Keep CSV record widths in memory, never store private values as metadata."""
+    """Сохраняет длину каждой строки для повторной записи пустых полей."""
     widths = array("I")
     max_rows, max_cols = sheet.Rows.Count, sheet.Columns.Count
     chunk = []
