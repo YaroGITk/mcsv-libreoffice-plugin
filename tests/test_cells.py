@@ -2,7 +2,6 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python/pythonpath"))
 from mcsv import cells, core
@@ -46,64 +45,33 @@ class Sheet:
 
 
 class DecimalExportTests(unittest.TestCase):
-    def setUp(self):
-        self.formats = Mock()
-        self.formats.getByKey.return_value = SimpleNamespace(
-            Type=16, StandardFormat=True, Decimals=0, Locale="en-US"
-        )
-        self.locales = Mock()
-        self.locales.getLocaleItem.return_value.decimalSeparator = "."
-        self.render = cells.decimal_comma_formatter(self.formats, self.locales)
-
-    def convert(self, text, kind="VALUE", result="VALUE"):
-        cell = SimpleNamespace(
-            String=text,
-            Type=SimpleNamespace(value=kind),
-            FormulaResultType=SimpleNamespace(value=result),
-            NumberFormat=5,
-        )
-        return self.render(cell)
+    def assert_display_preserved(self, *shown):
+        values = {(column, 0): text for column, text in enumerate(shown)}
+        sheet = Sheet(values, [area(0, 0, len(shown) - 1, 0)])
+        for is_copy in (True, False):
+            with self.subTest(is_copy=is_copy):
+                self.assertEqual(list(cells.sheet_rows(sheet, is_copy)), [list(shown)])
 
     def test_numeric_display_preserves_sign_precision_and_exponent(self):
-        for shown, expected in (
-            ("0.1", "0,1"),
-            ("-0.2500", "-0,2500"),
-            ("1,234,567.80", "1234567,80"),
-            ("1.20E-05", "1,20E-05"),
-            ("1,25", "1,25"),
-            ("42", "42"),
-        ):
-            with self.subTest(shown=shown):
-                self.assertEqual(self.convert(shown), expected)
-        self.formats.getByKey.assert_called_once_with(5)
+        self.assert_display_preserved("0,01", "1,20", "1,00", "-0,2500", "1,20E-05", "42")
+        self.assert_display_preserved("0.01", "1.20", "1.00", "-0.2500", "1.20E-05", "42")
 
-    def test_numeric_and_text_formulas_are_distinct(self):
-        self.assertEqual(self.convert("0.1250", "FORMULA"), "0,1250")
-        self.assertEqual(self.convert("0.1250", "FORMULA", "TEXT"), "0.1250")
-        self.assertEqual(self.convert("#DIV/0!", "FORMULA"), "#DIV/0!")
+    def test_mixed_decimal_and_thousands_separators(self):
+        self.assert_display_preserved("1,234,567.80", "1.234.567,80", "1\u00a0234,50", "1.234")
+
+    def test_formula_results_and_errors_keep_their_display(self):
+        self.assert_display_preserved("0.1250", "0,1250", "1.25", "#DIV/0!")
 
     def test_text_identifiers_and_non_decimal_formats_are_unchanged(self):
-        for text in ("001.25", "v2.2.4", "1.25", "12.03.2026", "user@example.org"):
-            self.assertEqual(self.convert(text, "TEXT"), text)
-        self.formats.getByKey.assert_not_called()
-        for code, text in ((3, "23.01"), (4, "12.30"), (8, "1.25"), (128, "1.25%")):
-            with self.subTest(code=code):
-                self.formats.getByKey.return_value.Type = code
-                self.render = cells.decimal_comma_formatter(self.formats, self.locales)
-                self.assertEqual(self.convert(text), text)
+        self.assert_display_preserved("001.25", "v2.2.4", "user@example.org", "12.03.2026")
+        self.assert_display_preserved("23.01", "12.30", "1.25%", "123.45")
 
-    def test_format_keys_do_not_leak_between_documents(self):
-        self.assertEqual(self.convert("1.234"), "1,234")
-        self.locales.getLocaleItem.return_value.decimalSeparator = ","
-        self.render = cells.decimal_comma_formatter(self.formats, self.locales)
-        self.assertEqual(self.convert("1.234"), "1.234")
-
-    def test_custom_literal_dot_is_not_a_decimal_separator(self):
-        self.formats.getByKey.return_value = SimpleNamespace(
-            Type=17, StandardFormat=False, Decimals=0
-        )
-        self.assertEqual(self.convert("123.45"), "123.45")
-        self.locales.getLocaleItem.assert_not_called()
+    def test_decimal_display_does_not_leak_between_documents(self):
+        english = Sheet({(0, 0): "1.20"}, [area(0, 0, 0, 0)])
+        russian = Sheet({(0, 0): "1,20"}, [area(0, 0, 0, 0)])
+        pending = cells.sheet_rows(english, True)
+        self.assertEqual(list(cells.sheet_rows(russian, True)), [["1,20"]])
+        self.assertEqual(list(pending), [["1.20"]])
 
 
 class CellTests(unittest.TestCase):

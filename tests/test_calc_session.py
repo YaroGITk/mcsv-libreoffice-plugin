@@ -95,7 +95,7 @@ class CalcSessionTests(unittest.TestCase):
             if path.is_file() and not path.name.startswith(".~lock"):
                 self.assertNotIn(b"SECRET", path.read_bytes())
 
-    def test_ods_decimal_comma_for_numbers_and_numeric_formulas(self):
+    def test_ods_export_preserves_cell_locale_and_precision(self):
         import uno
 
         source = self.folder / "numbers.ods"
@@ -124,13 +124,29 @@ class CalcSessionTests(unittest.TestCase):
         number(6, 1234, "#.##0", "de", "DE")
         number(7, 1234.5, "#,##0.00")
         sheet.getCellByPosition(8, 0).Value = 0.1
+        number(9, 1, "0,00", "ru", "RU")
+        number(10, "=1/8", "0,0000", "ru", "RU")
         doc.storeAsURL(source.as_uri(), (property_value("FilterName", "calc8"),))
         doc.close(True)
 
         original = source.read_bytes()
         doc = self.desktop.loadComponentFromURL(source.as_uri(), "_blank", 0, self.hidden)
-        expected = ["001.25", "0,10", "-1,25", "0,1250", "1.25", "23.01", "1.234", "1234,50", "0,1"]
         try:
+            sheet = doc.Sheets.getByIndex(0)
+            system_decimal = sheet.getCellByPosition(8, 0).String
+            expected = [
+                "001.25",
+                "0.10",
+                "-1,25",
+                "0.1250",
+                "1.25",
+                "23.01",
+                "1.234",
+                "1,234.50",
+                system_decimal,
+                "1,00",
+                "0,1250",
+            ]
             for delimiter, name in ((";", "semicolon"), (",", "comma")):
                 options = (property_value("DefaultDelimiter", delimiter),)
                 path = self.folder / (name + ".mcsv")
@@ -141,10 +157,13 @@ class CalcSessionTests(unittest.TestCase):
                 csv_path = self.folder / ".mcsv" / path.name / "Shared.csv"
                 raw = csv_path.read_text(encoding="utf-8")
                 if delimiter == ",":
-                    self.assertIn('"0,10"', raw)
+                    self.assertIn('"-1,25"', raw)
+                    self.assertIn('"1,234.50"', raw)
                 else:
-                    self.assertIn(";0,10;", raw)
-                self.assertEqual(doc.Sheets.getByIndex(0).getCellByPosition(1, 0).String, "0.10")
+                    self.assertIn(";0.10;-1,25;0.1250;", raw)
+                self.assertEqual(
+                    [sheet.getCellByPosition(i, 0).String for i in range(len(expected))], expected
+                )
         finally:
             doc.close(True)
         self.assertEqual(source.read_bytes(), original)

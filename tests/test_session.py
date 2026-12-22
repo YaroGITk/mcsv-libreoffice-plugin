@@ -44,7 +44,7 @@ with patch.dict(
     },
 ):
     from mcsv import session as sessions
-    from mcsv_component import MCSVFilter, cells, runtime, ui
+    from mcsv_component import MCSVFilter, runtime, ui
 
 
 class SessionTests(unittest.TestCase):
@@ -97,21 +97,27 @@ class SessionTests(unittest.TestCase):
                 )
                 self.assertNotIn("visible", data["sheets"][1])
 
-    def test_decimal_conversion_is_only_used_for_new_calc_exports(self):
-        sheet = SimpleNamespace(Name="Лист", CodeName="id", IsVisible=True)
+    def test_decimal_display_survives_new_export_copy_and_in_place_save(self):
+        sheet = Mock(Name="Лист", CodeName="id", IsVisible=True)
+        bounds = SimpleNamespace(StartColumn=0, EndColumn=0, StartRow=0, EndRow=0)
+        sheet.queryContentCells.return_value.getRangeAddresses.return_value = [bounds]
+        used = sheet.getCellRangeByPosition.return_value
+        used.queryVisibleCells.return_value.getRangeAddresses.return_value = [bounds]
+        sheet.createCursorByRange.return_value.RangeAddress = bounds
+        cell = sheet.getCellByPosition.return_value
+        cell.Type.value, cell.Value = "VALUE", 1.2
         self.doc.Sheets.Count = 1
         self.doc.Sheets.getByIndex.return_value = sheet
         exporter = MCSVFilter(self.ctx)
         exporter.setSourceDocument(self.doc)
         session = self.session()
-        with patch.object(cells, "sheet_rows") as rows:
-            for is_copy in (False, True):
-                exporter._collect(session, is_copy, ";")
-                self.assertIsNone(rows.call_args.kwargs["render"])
-            session.path = None
-            for source in (None, session):
-                exporter._collect(source, True, ";")
-                self.assertTrue(callable(rows.call_args.kwargs["render"]))
+        pending = SimpleNamespace(path=None, mapping={}, widths={})
+        for source, is_copy in ((None, True), (pending, True), (session, False), (session, True)):
+            for shown in ("1.20", "1,20"):
+                with self.subTest(source=source, is_copy=is_copy, shown=shown):
+                    cell.String = shown
+                    _, _, _, rows = exporter._collect(source, is_copy, ";")
+                    self.assertEqual(list(rows[0]), [[shown]])
 
     def test_no_visible_sheet_rejected(self):
         with self.assertRaises(core.FormatError):

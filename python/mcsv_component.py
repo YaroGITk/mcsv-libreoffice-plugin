@@ -157,11 +157,6 @@ class MCSVFilter(
         config = core.new_config()
         config["default_delimiter"] = delimiter
         mapping, widths, rows = {}, {}, []
-        render = None
-        if is_copy and not (session and session.path):
-            render = cells.decimal_comma_formatter(
-                self.doc.NumberFormats, ui.service(self.ctx, "com.sun.star.i18n.LocaleData")
-            )
         sheets = self.doc.Sheets
         for index in range(sheets.Count):
             if self.cancelled:
@@ -183,9 +178,7 @@ class MCSVFilter(
             mapping[key] = item
             shape = session.widths.get(key, ()) if session else ()
             widths[key] = shape
-            rows.append(
-                cells.sheet_rows(sheet, is_copy, shape, lambda: self.cancelled, render=render)
-            )
+            rows.append(cells.sheet_rows(sheet, is_copy, shape, lambda: self.cancelled))
         if not any(item.get("visible", True) for item in config["sheets"]):
             raise core.FormatError("В документе нет видимых листов для экспорта.")
         return config, mapping, widths, rows
