@@ -95,6 +95,60 @@ class CalcSessionTests(unittest.TestCase):
             if path.is_file() and not path.name.startswith(".~lock"):
                 self.assertNotIn(b"SECRET", path.read_bytes())
 
+    def test_ods_decimal_comma_for_numbers_and_numeric_formulas(self):
+        import uno
+
+        source = self.folder / "numbers.ods"
+        doc = self.new_book("001.25")
+        sheet = doc.Sheets.getByIndex(0)
+        formats = doc.NumberFormats
+
+        def number(column, value, code, language="en", country="US"):
+            locale = uno.createUnoStruct("com.sun.star.lang.Locale")
+            locale.Language, locale.Country = language, country
+            key = formats.queryKey(code, locale, True)
+            if key == -1:
+                key = formats.addNew(code, locale)
+            cell = sheet.getCellByPosition(column, 0)
+            cell.NumberFormat = key
+            if isinstance(value, str):
+                cell.Formula = value
+            else:
+                cell.Value = value
+
+        number(1, 0.1, "0.00")
+        number(2, -1.25, "0,00", "ru", "RU")
+        number(3, "=1/8", "0.0000")
+        number(4, '="1.25"', "0.00")
+        number(5, 45680, "DD.MM")
+        number(6, 1234, "#.##0", "de", "DE")
+        number(7, 1234.5, "#,##0.00")
+        sheet.getCellByPosition(8, 0).Value = 0.1
+        doc.storeAsURL(source.as_uri(), (property_value("FilterName", "calc8"),))
+        doc.close(True)
+
+        original = source.read_bytes()
+        doc = self.desktop.loadComponentFromURL(source.as_uri(), "_blank", 0, self.hidden)
+        expected = ["001.25", "0,10", "-1,25", "0,1250", "1.25", "23.01", "1.234", "1234,50", "0,1"]
+        try:
+            for delimiter, name in ((";", "semicolon"), (",", "comma")):
+                options = (property_value("DefaultDelimiter", delimiter),)
+                path = self.folder / (name + ".mcsv")
+                doc.storeToURL(
+                    path.as_uri(), self.options + (property_value("FilterData", options),)
+                )
+                self.assert_export(path, {"Shared": [expected]})
+                csv_path = self.folder / ".mcsv" / path.name / "Shared.csv"
+                raw = csv_path.read_text(encoding="utf-8")
+                if delimiter == ",":
+                    self.assertIn('"0,10"', raw)
+                else:
+                    self.assertIn(";0,10;", raw)
+                self.assertEqual(doc.Sheets.getByIndex(0).getCellByPosition(1, 0).String, "0.10")
+        finally:
+            doc.close(True)
+        self.assertEqual(source.read_bytes(), original)
+
     def test_hidden_sheet_round_trip_and_column_protection(self):
         from com.sun.star.io import IOException
 

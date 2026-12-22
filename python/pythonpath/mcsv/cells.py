@@ -1,7 +1,9 @@
 """Чтение и заполнение ячеек Calc с учётом видимости."""
 
+import re
 from array import array
 from bisect import bisect_left, bisect_right
+from functools import lru_cache
 
 from .errors import Cancelled, FormatError
 
@@ -53,7 +55,37 @@ def _layout(sheet, addresses, widths, is_copy):
     return rows, columns, last_row
 
 
-def _display(sheet, col, row, is_copy):
+# Флаги NUMBER и SCIENTIFIC из com.sun.star.util.NumberFormat.
+_DECIMAL_FORMATS = 16 | 32
+_DECIMAL = re.compile(r"[+\-−]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]+(?:[Ee][+-]?[0-9]+)?")
+
+
+def decimal_comma_formatter(formats, locale_data):
+    """Форматы и их ключи принадлежат только экспортируемому документу."""
+
+    @lru_cache(maxsize=128)
+    def uses_decimal_point(key):
+        fmt = formats.getByKey(key)
+        if not (fmt.Type & _DECIMAL_FORMATS) or not (fmt.StandardFormat or fmt.Decimals):
+            return False
+        return locale_data.getLocaleItem(fmt.Locale).decimalSeparator == "."
+
+    def render(cell) -> str:
+        text = cell.String
+        if "." not in text or not _DECIMAL.fullmatch(text):
+            return text
+        kind = cell.Type.value
+        if kind == "FORMULA":
+            kind = cell.FormulaResultType.value
+        if kind != "VALUE" or not uses_decimal_point(cell.NumberFormat):
+            return text
+        # Сохраняем точность отображения Calc, не переводя число повторно в float.
+        return text.replace(",", "").replace(".", ",")
+
+    return render
+
+
+def _display(sheet, col, row, is_copy, render):
     cell = sheet.getCellByPosition(col, row)
     # Только верхняя левая ячейка объединения хранит отображаемое значение.
     cursor = sheet.createCursorByRange(cell)
@@ -62,10 +94,10 @@ def _display(sheet, col, row, is_copy):
     if (bounds.StartColumn, bounds.StartRow) != (col, row):
         _require_copy(is_copy)
         return ""
-    return cell.String
+    return render(cell) if render else cell.String
 
 
-def sheet_rows(sheet, is_copy, widths=(), cancelled=None):
+def sheet_rows(sheet, is_copy, widths=(), cancelled=None, *, render=None):
     addresses = sheet.queryContentCells(1 | 2 | 4 | 16).getRangeAddresses()
     if not addresses and not widths:
         return
@@ -93,7 +125,7 @@ def sheet_rows(sheet, is_copy, widths=(), cancelled=None):
                 for index in range(left, right):
                     if index % 128 == 0 and cancelled and cancelled():
                         raise Cancelled()
-                    values[index] = _display(sheet, columns[index], row, is_copy)
+                    values[index] = _display(sheet, columns[index], row, is_copy, render)
                     if values[index]:
                         size = max(size, index + 1)
             yield values[:size]

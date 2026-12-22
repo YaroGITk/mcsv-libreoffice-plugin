@@ -44,7 +44,7 @@ with patch.dict(
     },
 ):
     from mcsv import session as sessions
-    from mcsv_component import MCSVFilter, runtime, ui
+    from mcsv_component import MCSVFilter, cells, runtime, ui
 
 
 class SessionTests(unittest.TestCase):
@@ -96,6 +96,22 @@ class SessionTests(unittest.TestCase):
                     [item.get("visible", True) for item in data["sheets"]], [False, True, False]
                 )
                 self.assertNotIn("visible", data["sheets"][1])
+
+    def test_decimal_conversion_is_only_used_for_new_calc_exports(self):
+        sheet = SimpleNamespace(Name="Лист", CodeName="id", IsVisible=True)
+        self.doc.Sheets.Count = 1
+        self.doc.Sheets.getByIndex.return_value = sheet
+        exporter = MCSVFilter(self.ctx)
+        exporter.setSourceDocument(self.doc)
+        session = self.session()
+        with patch.object(cells, "sheet_rows") as rows:
+            for is_copy in (False, True):
+                exporter._collect(session, is_copy, ";")
+                self.assertIsNone(rows.call_args.kwargs["render"])
+            session.path = None
+            for source in (None, session):
+                exporter._collect(source, True, ";")
+                self.assertTrue(callable(rows.call_args.kwargs["render"]))
 
     def test_no_visible_sheet_rejected(self):
         with self.assertRaises(core.FormatError):

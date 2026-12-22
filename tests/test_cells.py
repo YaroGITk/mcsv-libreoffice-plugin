@@ -2,6 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python/pythonpath"))
 from mcsv import cells, core
@@ -42,6 +43,67 @@ class Sheet:
             collapseToMergedArea=lambda: None,
             RangeAddress=self.merged.get(cell.pos, area(c, r, c, r)),
         )
+
+
+class DecimalExportTests(unittest.TestCase):
+    def setUp(self):
+        self.formats = Mock()
+        self.formats.getByKey.return_value = SimpleNamespace(
+            Type=16, StandardFormat=True, Decimals=0, Locale="en-US"
+        )
+        self.locales = Mock()
+        self.locales.getLocaleItem.return_value.decimalSeparator = "."
+        self.render = cells.decimal_comma_formatter(self.formats, self.locales)
+
+    def convert(self, text, kind="VALUE", result="VALUE"):
+        cell = SimpleNamespace(
+            String=text,
+            Type=SimpleNamespace(value=kind),
+            FormulaResultType=SimpleNamespace(value=result),
+            NumberFormat=5,
+        )
+        return self.render(cell)
+
+    def test_numeric_display_preserves_sign_precision_and_exponent(self):
+        for shown, expected in (
+            ("0.1", "0,1"),
+            ("-0.2500", "-0,2500"),
+            ("1,234,567.80", "1234567,80"),
+            ("1.20E-05", "1,20E-05"),
+            ("1,25", "1,25"),
+            ("42", "42"),
+        ):
+            with self.subTest(shown=shown):
+                self.assertEqual(self.convert(shown), expected)
+        self.formats.getByKey.assert_called_once_with(5)
+
+    def test_numeric_and_text_formulas_are_distinct(self):
+        self.assertEqual(self.convert("0.1250", "FORMULA"), "0,1250")
+        self.assertEqual(self.convert("0.1250", "FORMULA", "TEXT"), "0.1250")
+        self.assertEqual(self.convert("#DIV/0!", "FORMULA"), "#DIV/0!")
+
+    def test_text_identifiers_and_non_decimal_formats_are_unchanged(self):
+        for text in ("001.25", "v2.2.4", "1.25", "12.03.2026", "user@example.org"):
+            self.assertEqual(self.convert(text, "TEXT"), text)
+        self.formats.getByKey.assert_not_called()
+        for code, text in ((3, "23.01"), (4, "12.30"), (8, "1.25"), (128, "1.25%")):
+            with self.subTest(code=code):
+                self.formats.getByKey.return_value.Type = code
+                self.render = cells.decimal_comma_formatter(self.formats, self.locales)
+                self.assertEqual(self.convert(text), text)
+
+    def test_format_keys_do_not_leak_between_documents(self):
+        self.assertEqual(self.convert("1.234"), "1,234")
+        self.locales.getLocaleItem.return_value.decimalSeparator = ","
+        self.render = cells.decimal_comma_formatter(self.formats, self.locales)
+        self.assertEqual(self.convert("1.234"), "1.234")
+
+    def test_custom_literal_dot_is_not_a_decimal_separator(self):
+        self.formats.getByKey.return_value = SimpleNamespace(
+            Type=17, StandardFormat=False, Decimals=0
+        )
+        self.assertEqual(self.convert("123.45"), "123.45")
+        self.locales.getLocaleItem.assert_not_called()
 
 
 class CellTests(unittest.TestCase):
