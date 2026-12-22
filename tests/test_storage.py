@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python/pythonpath"))
-from mcsv import core, validation
+from mcsv import core, save, storage, validation
 
 
 class StorageTests(unittest.TestCase):
@@ -51,7 +51,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(core.read_workspace(self.p)[1], [[["mine"]]])
 
     def test_unchanged_save_skips_all_replacements(self):
-        with patch.object(core, "atomic_write", side_effect=AssertionError("unexpected write")):
+        with patch.object(save, "atomic_write", side_effect=AssertionError("unexpected write")):
             core.save_workspace(self.p, *core.read_workspace(self.p))
 
     def test_one_edit_keeps_manifest_bytes_custom_names_and_other_csv(self):
@@ -63,7 +63,7 @@ class StorageTests(unittest.TestCase):
         self.csv.rename(custom)
         self.p.write_text(json.dumps(data), encoding="utf-8")
         before = self.tree()
-        with patch.object(core, "atomic_write", wraps=core.atomic_write) as write:
+        with patch.object(save, "atomic_write", wraps=core.atomic_write) as write:
             core.save_workspace(self.p, self.d, [[["edit"]], [["two"]]], core.fingerprint(self.p))
         self.assertEqual([c.args[0] for c in write.call_args_list], [custom])
         before[custom.relative_to(self.folder)] = b"edit\r\n"
@@ -158,7 +158,7 @@ class StorageTests(unittest.TestCase):
                 raise OSError("disk full")
             return write(path, *args, **kwargs)
 
-        with patch.object(core, "atomic_write", fail_second), self.assertRaises(OSError):
+        with patch.object(save, "atomic_write", fail_second), self.assertRaises(OSError):
             core.save_workspace(self.p, data, [[["A"]], [["B"]]])
         self.assertEqual(self.csv.read_bytes(), b"A\r\n")
         self.assertEqual(self.csv.with_name("B.csv").read_bytes(), b"b\r\n")
@@ -204,7 +204,7 @@ class StorageTests(unittest.TestCase):
                 changed.append(True)
             return result
 
-        with patch.object(core, "check_unchanged", edit), self.assertRaises(core.ConflictError):
+        with patch.object(save, "check_unchanged", edit), self.assertRaises(core.ConflictError):
             core.save_workspace(self.p, self.d, [[["mine"]]], expected)
         self.assertEqual(self.csv.read_text(encoding="utf-8"), "external")
 
@@ -332,7 +332,7 @@ class StorageTests(unittest.TestCase):
                 self.p.write_bytes(core.encode(changed))
             return state
 
-        with patch.object(core, "decode", external_edit):
+        with patch.object(storage, "decode", external_edit):
             config, baseline = core.read_state(self.p)
         self.assertEqual(config, self.d)
         self.assertEqual(core.read_manifest(self.p), changed)

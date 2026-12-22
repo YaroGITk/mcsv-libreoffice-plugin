@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python/pythonpath"))
-from mcsv import core
+from mcsv import core, save
 
 
 def interfaces(*names):
@@ -130,7 +130,7 @@ class SessionTests(unittest.TestCase):
         session = self.session()
         plan = core.prepare_save(self.path, self.config, [[["updated"]]])
         session.pending = runtime.PendingSave(plan, {}, {}, None, False, "OnSave")
-        with patch.object(core, "atomic_write", side_effect=OSError("disk full")), \
+        with patch.object(save, "atomic_write", side_effect=OSError("disk full")), \
                 self.assertLogs("mcsv", "ERROR"):
             self.event(session, "OnSaveDone")
         self.doc.setModified.assert_called_with(True)

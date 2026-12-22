@@ -1,8 +1,9 @@
-"""Coordinate writers at the workspace, independent of user and temporary directory."""
+"""Блокировка и проверка конфликтов при сохранении набора."""
 import os
 from pathlib import Path
 
-from .errors import ConflictError, FormatError
+from .errors import ConflictError, FormatError, error_message
+from .storage import data_root, file_digest, fingerprint, peek_manifest, same_path
 
 
 class SaveLock:
@@ -15,7 +16,7 @@ class SaveLock:
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
             if os.name == "nt":
-                # Windows removes the shared lock file on last close, including crashes.
+                # Windows удалит файл при закрытии последнего дескриптора.
                 import msvcrt
 
                 self.file = os.open(path, flags | os.O_TEMPORARY, 0o600)
@@ -25,7 +26,7 @@ class SaveLock:
 
                 self.file = os.open(path, flags, 0o600)
                 fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # A previous owner may have unlinked the name before our flock.
+                # Предыдущий владелец мог удалить файл до захвата блокировки.
                 if not os.path.samestat(os.fstat(self.file), path.stat()):
                     raise OSError("Блокировка изменилась")
         except OSError as exc:
@@ -36,7 +37,13 @@ class SaveLock:
                 "Не удалось заблокировать набор. Проверьте права и другие окна Calc."
             ) from exc
 
-    def release(self):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.release()
+
+    def release(self) -> None:
         if self.file is None:
             return
         try:
@@ -53,3 +60,59 @@ class SaveLock:
             self.path.parent.rmdir()
         except OSError:
             pass
+
+
+def lock_for(root: Path) -> SaveLock:
+    return SaveLock(root.parent / ".locks" / (root.name + ".lock"))
+
+
+def verify_file(path, digest) -> None:
+    if path.is_symlink() or (file_digest(path) if path.exists() else None) != digest:
+        raise ConflictError("Файл изменился во время сохранения: " + path.name)
+
+
+def check_unchanged(path, expected, data=None):
+    try:
+        actual = fingerprint(path, data)
+    except (OSError, FormatError) as exc:
+        raise ConflictError("Не удалось проверить файлы набора. " + error_message(exc)) from exc
+    changed = [
+        key
+        for key in set(expected) | set(actual)
+        if expected.get(key) != actual.get(key)
+    ]
+    if changed:
+        labels = [
+            "конфигурация .mcsv" if key == "manifest" else key.split(":", 1)[1]
+            for key in sorted(changed)
+        ]
+        raise ConflictError(
+            "Файлы изменены вне этого окна: "
+            + ", ".join(labels[:8])
+            + ". Сохранение отменено. Сохраните свои правки под новым именем через «Сохранить как…», затем переоткройте исходный набор."
+        )
+    return actual
+
+
+def check_data_aliases(path, root):
+    for other in Path(path).parent.iterdir():
+        if (
+            other == Path(path)
+            or not other.is_file()
+            or other.suffix.lower() != ".mcsv"
+        ):
+            continue
+        try:
+            candidate = peek_manifest(other)
+        except (OSError, FormatError) as exc:
+            raise ConflictError("Проверьте соседнюю конфигурацию: " + other.name) from exc
+        if (
+            candidate
+            and candidate.get("version") == 2
+            and same_path(data_root(other, candidate), root)
+        ):
+            raise ConflictError(
+                "Другой файл ссылается на эти же CSV: "
+                + other.name
+                + ". Сохраните независимую копию под новым именем в другой папке."
+            )

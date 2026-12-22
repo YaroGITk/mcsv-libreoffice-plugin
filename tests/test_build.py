@@ -1,4 +1,5 @@
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -38,6 +39,20 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             build.build(self.root)
         self.assertEqual(out.read_bytes(), before)
+
+    def test_packaged_core_runs_without_uno_or_source_checkout(self):
+        _, out = build.build(self.root)
+        check = """
+import sys
+sys.path.insert(0, sys.argv[1] + "/python/pythonpath")
+from mcsv import core
+data = core.new_config()
+data["sheets"] = [core.new_sheet("Проверка")]
+assert core.decode(core.encode(data)) == data
+assert "uno" not in sys.modules
+"""
+        subprocess.run([sys.executable, "-I", "-c", check, str(out)], cwd=self.root,
+                       check=True, timeout=30)
 
     def test_registration_mismatch(self):
         f = self.root / "Types.xcu"

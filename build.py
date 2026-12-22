@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ("__init__", "cells", "core", "errors", "format", "guard", "legacy", "runtime", "ui", "validation")
+MODULES = ("__init__", "bundle", "cells", "core", "errors", "format", "guard", "legacy", "runtime", "save", "storage", "ui", "validation")
 COMPONENT = "python/mcsv_component.py"
 METADATA = ("description.xml", "META-INF/manifest.xml", "Types.xcu", "Filters.xcu")
 FILES = METADATA + (COMPONENT,) + tuple("python/pythonpath/mcsv/" + m + ".py" for m in MODULES)
