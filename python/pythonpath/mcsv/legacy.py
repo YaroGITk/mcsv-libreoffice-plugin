@@ -2,6 +2,7 @@
 
 import re
 from pathlib import Path, PurePosixPath
+
 from .errors import FormatError
 from .validation import sheet_list, validate_item
 
@@ -13,8 +14,7 @@ def _legacy_path(rel, uid):
     if not isinstance(rel, str) or "\\" in rel or "\x00" in rel:
         raise FormatError("Некорректный путь CSV.")
     parts = PurePosixPath(rel).parts
-    if (len(parts) < 3 or parts[:2] != (".mcsv", uid)
-            or ".." in parts or not rel.endswith(".csv")):
+    if len(parts) < 3 or parts[:2] != (".mcsv", uid) or ".." in parts or not rel.endswith(".csv"):
         raise FormatError("CSV должен находиться внутри .mcsv/" + uid)
     return parts
 
@@ -51,6 +51,6 @@ def csv_path(manifest, data, item):
     target = target.resolve()
     try:
         target.relative_to(expected)
-    except ValueError:
-        raise FormatError("CSV находится за пределами каталога конфигурации.")
+    except ValueError as exc:
+        raise FormatError("CSV находится за пределами каталога конфигурации.") from exc
     return target

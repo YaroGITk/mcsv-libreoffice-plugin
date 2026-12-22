@@ -83,8 +83,11 @@ class PreparedSave:
                 shutil.copyfileobj(src, stream)
         else:
             original = None
-            if (prior and prior["delimiter"] == item["delimiter"]
-                    and prior["encoding"] == item["encoding"]):
+            if (
+                prior
+                and prior["delimiter"] == item["delimiter"]
+                and prior["encoding"] == item["encoding"]
+            ):
                 original = iter_sheet(csv_path(self.path, self.previous, prior), prior)
             if _write_csv(stream, item, rows, original):
                 self.saved_baseline[key] = self.baseline[key]
@@ -109,8 +112,11 @@ class PreparedSave:
     def write_manifest(self) -> None:
         self.check()
         if self.saved_baseline["manifest"] != self.baseline["manifest"]:
-            atomic_write(self.path, self.raw, before_replace=lambda path:
-                         verify_file(path, self.baseline["manifest"]))
+            atomic_write(
+                self.path,
+                self.raw,
+                before_replace=lambda path: verify_file(path, self.baseline["manifest"]),
+            )
 
     def close(self) -> None:
         if self.lease is not None:
@@ -179,8 +185,9 @@ def _save_target(path, root, expected):
     baseline = fingerprint_from_bytes(path, previous, raw)
     if expected is not None and baseline != expected:
         raise ConflictError("Набор изменён извне. Сохраните изменения под новым именем.")
-    if any(k.startswith("extra:") or (k.startswith("csv:") and v is None)
-           for k, v in baseline.items()):
+    if any(
+        k.startswith("extra:") or (k.startswith("csv:") and v is None) for k, v in baseline.items()
+    ):
         raise ConflictError("Проверьте отсутствующие или посторонние CSV в папке набора.")
     check_data_aliases(path, root)
     hide_data_directory(root.parent)

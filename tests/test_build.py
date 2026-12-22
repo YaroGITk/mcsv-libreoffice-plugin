@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build
@@ -51,8 +52,26 @@ data["sheets"] = [core.new_sheet("Проверка")]
 assert core.decode(core.encode(data)) == data
 assert "uno" not in sys.modules
 """
-        subprocess.run([sys.executable, "-I", "-c", check, str(out)], cwd=self.root,
-                       check=True, timeout=30)
+        subprocess.run(
+            [sys.executable, "-I", "-c", check, str(out)], cwd=self.root, check=True, timeout=30
+        )
+
+    def test_build_errors_are_in_russian(self):
+        with patch.object(build, "build", side_effect=PermissionError("Access denied")):
+            with self.assertRaisesRegex(SystemExit, "Проверьте доступ"):
+                build.main()
+
+    def test_missing_xml_fields_rejected_in_russian(self):
+        for name, old, new, expected in (
+            ("Types.xcu", b'oor:name="PreferredFilter"', b'oor:name="Wrong"', "тип файла"),
+            ("description.xml", b"<version ", b"<wrong ", "версия"),
+        ):
+            target = self.root / name
+            original = target.read_bytes()
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, expected):
+                target.write_bytes(original.replace(old, new))
+                build.build(self.root)
+            target.write_bytes(original)
 
     def test_registration_mismatch(self):
         f = self.root / "Types.xcu"

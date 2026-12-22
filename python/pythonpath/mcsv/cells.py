@@ -1,4 +1,5 @@
 """Чтение и заполнение ячеек Calc с учётом видимости."""
+
 from array import array
 from bisect import bisect_left, bisect_right
 
@@ -108,7 +109,9 @@ def fill_sheet(sheet, rows, cancelled=None):
     def flush(start):
         if width:
             data = tuple(tuple(row) + ("",) * (width - len(row)) for row in chunk)
-            sheet.getCellRangeByPosition(0, start, width - 1, start + len(chunk) - 1).setDataArray(data)
+            sheet.getCellRangeByPosition(0, start, width - 1, start + len(chunk) - 1).setDataArray(
+                data
+            )
 
     for row in rows:
         if cancelled and cancelled():

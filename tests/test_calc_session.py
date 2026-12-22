@@ -8,7 +8,6 @@ import unittest
 import uuid
 from pathlib import Path
 
-
 SOFFICE = os.environ.get("MCSV_SOFFICE")
 PACKAGE = Path(__file__).resolve().parents[1] / "dist/csvworkspace-mcsv.oxt"
 
@@ -41,7 +40,7 @@ def connect(pipe, process):
             time.sleep(0.1)
 
 
-@unittest.skipUnless(SOFFICE, "set MCSV_SOFFICE and run with LibreOffice's Python UNO bindings")
+@unittest.skipUnless(SOFFICE, "Укажите MCSV_SOFFICE и запустите тест с Python UNO из LibreOffice.")
 class CalcSessionTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -49,12 +48,20 @@ class CalcSessionTests(unittest.TestCase):
         self.folder = Path(temporary.name).resolve()
         profile = "-env:UserInstallation=" + (self.folder / "profile").as_uri()
         office = Path(SOFFICE)
-        subprocess.run([office.with_name("unopkg"), "add", profile, PACKAGE], check=True, timeout=90)
+        subprocess.run(
+            [office.with_name("unopkg"), "add", profile, PACKAGE], check=True, timeout=90
+        )
         pipe = "pipe,name=mcsv_" + uuid.uuid4().hex
-        process = subprocess.Popen([
-            office, profile, "--headless", "--norestore", "--nodefault",
-            "--accept=" + pipe + ";urp;StarOffice.ComponentContext",
-        ])
+        process = subprocess.Popen(
+            [
+                office,
+                profile,
+                "--headless",
+                "--norestore",
+                "--nodefault",
+                "--accept=" + pipe + ";urp;StarOffice.ComponentContext",
+            ]
+        )
         self.addCleanup(process.wait, timeout=15)
         self.addCleanup(process.terminate)
         self.desktop = connect(pipe, process)
@@ -72,13 +79,17 @@ class CalcSessionTests(unittest.TestCase):
     def assert_export(self, manifest, expected, hidden=()):
         data = json.loads(manifest.read_text(encoding="utf-8"))
         self.assertEqual([item["name"] for item in data["sheets"]], list(expected))
-        self.assertEqual([s["name"] for s in data["sheets"] if not s.get("visible", True)], list(hidden))
+        self.assertEqual(
+            [s["name"] for s in data["sheets"] if not s.get("visible", True)], list(hidden)
+        )
         root = manifest.parent / ".mcsv" / manifest.name
         self.assertEqual(data["data_directory"], manifest.name)
         self.assertEqual(set(root.iterdir()), {root / (name + ".csv") for name in expected})
         for item in data["sheets"]:
             with (root / item["file"]).open(encoding="utf-8", newline="") as stream:
-                self.assertEqual(list(csv.reader(stream, delimiter=item["delimiter"])), expected[item["name"]])
+                self.assertEqual(
+                    list(csv.reader(stream, delimiter=item["delimiter"])), expected[item["name"]]
+                )
         for path in manifest.parent.rglob("*"):
             self.assertNotEqual(path.name, ".backups")
             if path.is_file() and not path.name.startswith(".~lock"):
@@ -104,7 +115,11 @@ class CalcSessionTests(unittest.TestCase):
         sheet = doc.Sheets.getByName("Shared")
         sheet.getCellByPosition(0, 0).String = "Changed"
         doc.store()
-        self.assert_export(manifest, {"Shared": [["Changed", "Hidden column"]], "Draft": [["Hidden sheet"]]}, ["Draft"])
+        self.assert_export(
+            manifest,
+            {"Shared": [["Changed", "Hidden column"]], "Draft": [["Hidden sheet"]]},
+            ["Draft"],
+        )
         sheet.Columns.getByIndex(1).IsVisible = False
         with self.assertRaises(IOException):
             doc.store()
@@ -114,7 +129,11 @@ class CalcSessionTests(unittest.TestCase):
         doc.storeToURL(copy.as_uri(), self.options)
         self.assert_export(copy, {"Shared": [["Changed"]], "Draft": [["Hidden sheet"]]}, ["Draft"])
         doc.close(True)
-        self.assert_export(manifest, {"Shared": [["Changed", "Hidden column"]], "Draft": [["Hidden sheet"]]}, ["Draft"])
+        self.assert_export(
+            manifest,
+            {"Shared": [["Changed", "Hidden column"]], "Draft": [["Hidden sheet"]]},
+            ["Draft"],
+        )
         self.assertEqual(json.loads(manifest.read_text(encoding="utf-8")), saved)
 
     def test_toggle_first_and_last_tab_without_rewriting_csv(self):
@@ -133,16 +152,21 @@ class CalcSessionTests(unittest.TestCase):
 
         book = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
         self.assertFalse(book.Sheets.getByName("Shared").IsVisible)
+        self.assertTrue(book.getCurrentController().getActiveSheet().IsVisible)
         book.Sheets.getByName("Shared").IsVisible = True
         book.Sheets.getByName("Last").IsVisible = False
         book.store()
         book.close(True)
         self.assert_export(path, rows, ["Last"])
-        self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()})
+        self.assertEqual(
+            before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()}
+        )
         reopened = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
         self.assertTrue(reopened.Sheets.getByName("Shared").IsVisible)
         self.assertFalse(reopened.Sheets.getByName("Last").IsVisible)
-        self.assertEqual(reopened.Sheets.getByName("Last").getCellByPosition(0, 0).String, "Last value")
+        self.assertEqual(
+            reopened.Sheets.getByName("Last").getCellByPosition(0, 0).String, "Last value"
+        )
         reopened.close(True)
 
     def test_two_open_documents_in_one_process(self):
@@ -163,13 +187,15 @@ class CalcSessionTests(unittest.TestCase):
         public.Sheets.insertNewByName("Table", 2)
         table = public.Sheets.getByName("Table")
         cells = table.getCellRangeByPosition(0, 0, 4, 4)
-        cells.setDataArray((
-            ("SECRET", "SECRET", "Group", "SECRET", "Value"),
-            ("SECRET", "SECRET", "Keep", "SECRET", "First"),
-            ("SECRET", "SECRET", "Filter", "SECRET", "SECRET"),
-            ("SECRET", "SECRET", "Manual", "SECRET", "SECRET"),
-            ("SECRET", "SECRET", "Keep", "SECRET", "Last"),
-        ))
+        cells.setDataArray(
+            (
+                ("SECRET", "SECRET", "Group", "SECRET", "Value"),
+                ("SECRET", "SECRET", "Keep", "SECRET", "First"),
+                ("SECRET", "SECRET", "Filter", "SECRET", "SECRET"),
+                ("SECRET", "SECRET", "Manual", "SECRET", "SECRET"),
+                ("SECRET", "SECRET", "Keep", "SECRET", "Last"),
+            )
+        )
         descriptor = cells.createFilterDescriptor(True)
         descriptor.ContainsHeader = True
         field = uno.createUnoStruct("com.sun.star.sheet.TableFilterField")
@@ -208,7 +234,7 @@ class CalcSessionTests(unittest.TestCase):
         target = self.folder / "export.mcsv"
         public.storeAsURL(target.as_uri(), self.options)
         moved = self.folder / "export" / target.name
-        for attempt in range(100):
+        for _ in range(100):
             if moved.is_file() and not target.exists():
                 break
             time.sleep(0.1)
@@ -216,7 +242,6 @@ class CalcSessionTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertFalse((self.folder / ".mcsv").exists())
         private.close(True)
-
 
     def test_merged_values_not_disclosed_even_with_hidden_anchor(self):
         doc = self.new_book("PUBLIC")
@@ -240,17 +265,28 @@ class CalcSessionTests(unittest.TestCase):
         root = folder / ".mcsv" / "book.mcsv"
         root.mkdir(parents=True)
         path = folder / "book.mcsv"
-        entries = [dict(name=name, file=name + ".csv", delimiter=";", encoding="utf-8")
-                   for name in ("First", "Second")]
-        data = dict(format="mcsv", version=2, default_delimiter=";", sheets=entries,
-                    data_directory=path.name, saved_at="2025-12-01")
+        entries = [
+            dict(name=name, file=name + ".csv", delimiter=";", encoding="utf-8")
+            for name in ("First", "Second")
+        ]
+        data = dict(
+            format="mcsv",
+            version=2,
+            default_delimiter=";",
+            sheets=entries,
+            data_directory=path.name,
+            saved_at="2025-12-01",
+        )
         path.write_bytes(json.dumps(data).encode("utf-8"))
         (root / "First.csv").write_bytes(b"original;001\r\n")
         (root / "Second.csv").write_bytes(b'"unchanged";"001"\n')
 
         def contents():
-            return {p: p.read_bytes() for p in folder.rglob("*")
-                    if p.is_file() and not p.name.startswith(".~lock")}
+            return {
+                p: p.read_bytes()
+                for p in folder.rglob("*")
+                if p.is_file() and not p.name.startswith(".~lock")
+            }
 
         expected = contents()
         for value in (None, "first edit", "second edit"):
@@ -273,10 +309,16 @@ class CalcSessionTests(unittest.TestCase):
         original = folder / ".mcsv" / uid / uuid.uuid4().hex / (sid + ".csv")
         original.parent.mkdir(parents=True)
         original.write_bytes("Иван,001,\r\nстрока\r\n,,\r\n".encode("cp1251"))
-        entry = dict(id=sid, name="Оценки", encoding="cp1251", delimiter=",",
-                     file=original.relative_to(folder).as_posix())
-        path.write_text(json.dumps(dict(id=uid, version=1, format="mcsv", sheets=[entry])),
-                        encoding="utf-8")
+        entry = dict(
+            id=sid,
+            name="Оценки",
+            encoding="cp1251",
+            delimiter=",",
+            file=original.relative_to(folder).as_posix(),
+        )
+        path.write_text(
+            json.dumps(dict(id=uid, version=1, format="mcsv", sheets=[entry])), encoding="utf-8"
+        )
         doc = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
         self.assertIsNotNone(doc)
         sheet = doc.Sheets.getByName("Оценки")

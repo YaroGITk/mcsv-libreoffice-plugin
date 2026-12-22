@@ -28,8 +28,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(core.read_workspace(self.path)[1], [[["final"]]])
         self.assertEqual(
             set(self.path.parent.rglob("*")),
-            {self.path, self.path.parent / ".mcsv", core.data_root(self.path),
-             core.data_root(self.path) / "Public.csv"},
+            {
+                self.path,
+                self.path.parent / ".mcsv",
+                core.data_root(self.path),
+                core.data_root(self.path) / "Public.csv",
+            },
         )
 
     def test_unlisted_files_block_save_without_removing_them(self):
@@ -82,12 +86,12 @@ class WorkspaceTests(unittest.TestCase):
         before = (draft.read_bytes(), draft.stat().st_mtime_ns)
         for visible in (False, True, False):
             cfg = core.new_config()
-            cfg["sheets"] = [core.new_sheet("Public"),core.new_sheet("Draft")]
+            cfg["sheets"] = [core.new_sheet("Public"), core.new_sheet("Draft")]
             if not visible:
                 cfg["sheets"][1]["visible"] = False
             config = core.save_workspace(self.path, cfg, rows, core.fingerprint(self.path))
             self.assertEqual(config["sheets"][1].get("visible", True), visible)
-            self.assertEqual(core.read_workspace(self.path), (config,rows))
+            self.assertEqual(core.read_workspace(self.path), (config, rows))
             self.assertEqual((draft.read_bytes(), draft.stat().st_mtime_ns), before)
 
     def test_invalid_visibility(self):

@@ -1,10 +1,10 @@
 """Свойства документов Calc, параметры фильтра и диагностика."""
 
 import copy
-from logging.handlers import RotatingFileHandler
 import logging
 import os
 import tempfile
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import uno
@@ -16,6 +16,7 @@ FILTER = "MCSV Workspace"
 
 class _LimitedLog(RotatingFileHandler):
     """Ограничивает размер журнала и исключает данные из текста исключений."""
+
     def doRollover(self):
         self.stream.seek(0)
         self.stream.truncate(0)
@@ -40,7 +41,10 @@ if not LOG.handlers:
         suffix = str(os.getuid()) if hasattr(os, "getuid") else "user"
         handler = _LimitedLog(
             str(Path(tempfile.gettempdir()) / ("mcsv-" + suffix + ".log")),
-            encoding="utf-8", maxBytes=256 * 1024, backupCount=0, delay=True,
+            encoding="utf-8",
+            maxBytes=256 * 1024,
+            backupCount=0,
+            delay=True,
         )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     except OSError:
@@ -50,16 +54,13 @@ if not LOG.handlers:
 LOG.setLevel(logging.INFO)
 
 
-
 def properties(values) -> dict:
     return {p.Name: p.Value for p in values}
 
 
 def local_path(url: str) -> str:
     if not str(url).startswith("file:"):
-        raise core.FormatError(
-            "MCSV поддерживает локальные файлы. Выберите папку на компьютере."
-        )
+        raise core.FormatError("MCSV поддерживает локальные файлы. Выберите папку на компьютере.")
     return str(Path(uno.fileUrlToSystemPath(url)).absolute())
 
 
@@ -106,15 +107,10 @@ def sync_properties(doc, config):
         return
     modified = doc.isModified()
     values = {DEFAULT_PROPERTY: core.default_delimiter(config)}
-    values.update(
-        {SHEET_PROPERTY + i["name"]: i["delimiter"] for i in config["sheets"]}
-    )
+    values.update({SHEET_PROPERTY + i["name"]: i["delimiter"] for i in config["sheets"]})
     try:
         for descriptor in properties.getPropertySetInfo().getProperties():
-            if (
-                descriptor.Name.startswith(SHEET_PROPERTY)
-                and descriptor.Name not in values
-            ):
+            if descriptor.Name.startswith(SHEET_PROPERTY) and descriptor.Name not in values:
                 properties.removeProperty(descriptor.Name)
         for key, value in values.items():
             value = "TAB" if value == "\t" else value

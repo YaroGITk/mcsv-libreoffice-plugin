@@ -1,25 +1,34 @@
 """Фильтр импорта и экспорта MCSV для LibreOffice Calc."""
+
 import copy
-from pathlib import Path
 import sys
-LIBRARY = str(Path(__file__).resolve().parent / 'pythonpath')
-if LIBRARY not in sys.path:
-    sys.path.insert(0, LIBRARY)
+from pathlib import Path
+
 import uno
 import unohelper
-from com.sun.star.document import XFilter, XImporter, XExporter, XExtendedFilterDetection
+from com.sun.star.document import XExporter, XExtendedFilterDetection, XFilter, XImporter
 from com.sun.star.lang import XServiceInfo
-from mcsv import cells, core, ui, runtime
+
+# Загрузчик UNO запускает компонент из распакованного OXT.
+if (library := str(Path(__file__).resolve().parent / "pythonpath")) not in sys.path:
+    sys.path.insert(0, library)
+
+from mcsv import cells, core, runtime, ui
 from mcsv import session as sessions
 from mcsv.errors import error_message
 
-TYPE = 'org.csvworkspace.mcsv'
-IMPLEMENTATION = 'org.csvworkspace.MCSVFilter'
-SERVICES = ('com.sun.star.document.ImportFilter', 'com.sun.star.document.ExportFilter',
-            'com.sun.star.document.ExtendedTypeDetection')
+TYPE = "org.csvworkspace.mcsv"
+IMPLEMENTATION = "org.csvworkspace.MCSVFilter"
+SERVICES = (
+    "com.sun.star.document.ImportFilter",
+    "com.sun.star.document.ExportFilter",
+    "com.sun.star.document.ExtendedTypeDetection",
+)
 
 
-class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterDetection, XServiceInfo):
+class MCSVFilter(
+    unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterDetection, XServiceInfo
+):
     def __init__(self, ctx):
         self.ctx = ctx
         self.doc = None
@@ -37,79 +46,89 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
 
     def setTargetDocument(self, doc):
         self.cancelled = False
-        self.doc, self.mode = doc, 'import'
+        self.doc, self.mode = doc, "import"
 
     def setSourceDocument(self, doc):
         self.cancelled = False
-        self.doc, self.mode = doc, 'export'
+        self.doc, self.mode = doc, "export"
 
     def cancel(self):
         self.cancelled = True
 
     def detect(self, descriptor):
         values = runtime.properties(descriptor)
-        url = values.get('URL', '')
-        return (TYPE if str(url).lower().endswith('.mcsv') else '', descriptor)
+        url = values.get("URL", "")
+        return (TYPE if str(url).lower().endswith(".mcsv") else "", descriptor)
 
     def filter(self, descriptor):
         args = {}
-        runtime.LOG.info('Запущен фильтр MCSV. Режим %s', {'import': 'чтение', 'export': 'запись'}.get(self.mode, 'не задан'))
         try:
             args = runtime.properties(descriptor)
 
             if self.cancelled:
                 return False
 
-            path = runtime.local_path(args.get('URL', ''))
-            if self.mode == 'import':
+            path = runtime.local_path(args.get("URL", ""))
+            if self.mode == "import":
+                runtime.LOG.info("Открытие набора MCSV")
                 return self.load(path, args)
-            if self.mode == 'export':
+            if self.mode == "export":
+                runtime.LOG.info("Сохранение набора MCSV")
                 return self.save(path, args)
 
-            raise core.FormatError('Не задан документ для фильтра MCSV.')
+            raise core.FormatError("Не задан документ для фильтра MCSV.")
         except cells.Cancelled:
             return False
         except Exception as exc:
-            runtime.LOG.exception('Ошибка фильтра MCSV')
+            runtime.LOG.exception("Ошибка фильтра MCSV")
             try:
-                if not args.get('Hidden', False) and self.doc is not None and not runtime.hidden(self.doc):
+                if (
+                    not args.get("Hidden", False)
+                    and self.doc is not None
+                    and not runtime.hidden(self.doc)
+                ):
                     ui.message(self.ctx, error_message(exc))
             except Exception:
-                runtime.LOG.exception('Не удалось показать сообщение об ошибке MCSV')
+                runtime.LOG.exception("Не удалось показать сообщение об ошибке MCSV")
             return False
 
-    def load(self, path, args):
+    def load(self, path: str, args: dict) -> bool:
         config, baseline = core.read_state(path)
         was_empty = config is None
         if was_empty:
             config = core.new_config()
-            config['sheets'] = [core.new_sheet()]
+            config["sheets"] = [core.new_sheet()]
         else:
-            for item in config['sheets']:
-                if baseline.get('csv:' + item['file']) is None:
-                    raise core.FormatError('Отсутствует CSV листа «' + item['name'] + '». Перенесите папку набора целиком.')
+            for item in config["sheets"]:
+                if baseline.get("csv:" + item["file"]) is None:
+                    raise core.FormatError(
+                        "Отсутствует CSV листа «"
+                        + item["name"]
+                        + "». Перенесите папку набора целиком."
+                    )
 
         self.doc.lockControllers()
         try:
             old_names = list(self.doc.Sheets.getElementNames())
-            temporary = '_mcsv_' + core.new_id()[:12]
+            temporary = "_mcsv_" + core.new_id()[:12]
             self.doc.Sheets.insertNewByName(temporary, 0)
             for name in old_names:
                 self.doc.Sheets.removeByName(name)
             mapping, widths = {}, {}
-            for index, item in enumerate(config['sheets']):
+            for index, item in enumerate(config["sheets"]):
                 if self.cancelled:
                     return False
-                self.doc.Sheets.insertNewByName(item['name'], index)
-                sheet = self.doc.Sheets.getByName(item['name'])
-                sheet.CodeName = 'mcsv_' + core.new_id()
+                self.doc.Sheets.insertNewByName(item["name"], index)
+                sheet = self.doc.Sheets.getByName(item["name"])
+                sheet.CodeName = "mcsv_" + core.new_id()
                 key = runtime.code_name(sheet)
                 widths[key] = cells.fill_sheet(
-                    sheet, () if was_empty else core.iter_sheet(core.csv_path(path, config, item), item),
+                    sheet,
+                    () if was_empty else core.iter_sheet(core.csv_path(path, config, item), item),
                     lambda: self.cancelled,
                 )
                 mapping[key] = copy.deepcopy(item)
-                sheet.IsVisible = item.get('visible', True)
+                sheet.IsVisible = item.get("visible", True)
             self.doc.Sheets.removeByName(temporary)
         finally:
             self.doc.unlockControllers()
@@ -118,13 +137,17 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         sessions.Session(self.ctx, self.doc, path, config, mapping, baseline, widths)
         return True
 
-    def _settings(self, session, args):
+    def _settings(self, session, args: dict):
         settings = session.config if session and session.config else core.new_config()
         delimiter = runtime.document_default(self.doc, settings)
-        options = runtime.properties(args.get('FilterData', ()))
-        if 'DefaultDelimiter' in options:
-            delimiter = core.delimiter_value(options['DefaultDelimiter'])
-        if (not session or not session.path) and not args.get('Hidden') and not runtime.hidden(self.doc):
+        options = runtime.properties(args.get("FilterData", ()))
+        if "DefaultDelimiter" in options:
+            delimiter = core.delimiter_value(options["DefaultDelimiter"])
+        if (
+            (not session or not session.path)
+            and not args.get("Hidden")
+            and not runtime.hidden(self.doc)
+        ):
             controller = self.doc.getCurrentController()
             parent = controller.Frame.ContainerWindow if controller else None
             return ui.workspace_settings(self.ctx, delimiter, parent)
@@ -132,7 +155,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
 
     def _collect(self, session, is_copy, delimiter):
         config = core.new_config()
-        config['default_delimiter'] = delimiter
+        config["default_delimiter"] = delimiter
         mapping, widths, rows = {}, {}, []
         sheets = self.doc.Sheets
         for index in range(sheets.Count):
@@ -141,31 +164,34 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
             sheet = sheets.getByIndex(index)
             key = runtime.code_name(sheet)
             if key in mapping:
-                sheet.CodeName = 'mcsv_' + core.new_id()
+                sheet.CodeName = "mcsv_" + core.new_id()
                 key = runtime.code_name(sheet)
             known = session.mapping.get(key) if session else None
-            item = core.new_sheet(sheet.Name, runtime.sheet_delimiter(self.doc, sheet, known, delimiter))
+            item = core.new_sheet(
+                sheet.Name, runtime.sheet_delimiter(self.doc, sheet, known, delimiter)
+            )
             if not sheet.IsVisible:
-                item['visible'] = False
+                item["visible"] = False
             if known:
-                item['encoding'] = known['encoding']
-            config['sheets'].append(item)
+                item["encoding"] = known["encoding"]
+            config["sheets"].append(item)
             mapping[key] = item
             shape = session.widths.get(key, ()) if session else ()
             widths[key] = shape
             rows.append(cells.sheet_rows(sheet, is_copy, shape, lambda: self.cancelled))
-        if not any(item.get('visible', True) for item in config['sheets']):
-            raise core.FormatError('В документе нет видимых листов для экспорта.')
+        if not any(item.get("visible", True) for item in config["sheets"]):
+            raise core.FormatError("В документе нет видимых листов для экспорта.")
         return config, mapping, widths, rows
 
-    def _prepare(self, path, session, args):
+    def _prepare(self, path: str, session, args: dict) -> sessions.PendingSave:
         if session and session.relocation:
             target, source = session.relocation
             if Path(path) != target or self.doc.isModified():
-                raise core.ConflictError('Документ изменился перед переносом.')
+                raise core.ConflictError("Документ изменился перед переносом.")
             plan = core.prepare_save(path, source[1], None, source=source)
-            return sessions.PendingSave(plan, session.mapping, session.widths,
-                                       None, False, session.save_event)
+            return sessions.PendingSave(
+                plan, session.mapping, session.widths, None, False, session.save_event
+            )
         is_copy = not session or not core.same_path(session.path, path)
         delimiter = self._settings(session, args)
         if delimiter is None:
@@ -173,18 +199,19 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         target = core.bundle_path(path) if is_copy else Path(path)
         relocation = target if target != Path(path) else None
         if relocation and relocation.exists():
-            raise core.FormatError('В папке набора уже есть файл: ' + str(relocation))
+            raise core.FormatError("В папке набора уже есть файл: " + str(relocation))
         config, mapping, widths, rows = self._collect(session, is_copy, delimiter)
         expected = session.baseline if not is_copy else None
         plan = core.prepare_save(path, config, rows, expected=expected)
-        mapping = dict(zip(mapping, plan.data['sheets']))
-        return sessions.PendingSave(plan, mapping, widths, relocation, is_copy,
-                                   session.save_event if session else None)
+        mapping = dict(zip(mapping, plan.data["sheets"]))
+        return sessions.PendingSave(
+            plan, mapping, widths, relocation, is_copy, session.save_event if session else None
+        )
 
-    def save(self, path, args):
+    def save(self, path: str, args: dict) -> bool:
         session = sessions.get_session(self.doc)
         if session and (session.pending or (session.busy and not session.relocation)):
-            raise core.ConflictError('Предыдущее сохранение ещё не завершено.')
+            raise core.ConflictError("Предыдущее сохранение ещё не завершено.")
         previous_busy = session.busy if session else False
         if session:
             session.busy = True
@@ -196,7 +223,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
                 raise cells.Cancelled()
             if session is None:
                 session = sessions.Session(self.ctx, self.doc)
-            stream = args.get('OutputStream')
+            stream = args.get("OutputStream")
             if stream:
                 plan.check()
                 stream.writeBytes(uno.ByteSequence(plan.raw))

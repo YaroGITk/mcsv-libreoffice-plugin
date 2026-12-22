@@ -1,4 +1,5 @@
 """Проверка регистрации UNO и воспроизводимая сборка расширения."""
+
 import ast
 import os
 import tempfile
@@ -7,7 +8,22 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ("__init__", "bundle", "cells", "core", "errors", "format", "guard", "legacy", "runtime", "save", "session", "storage", "ui", "validation")
+MODULES = (
+    "__init__",
+    "bundle",
+    "cells",
+    "core",
+    "errors",
+    "format",
+    "guard",
+    "legacy",
+    "runtime",
+    "save",
+    "session",
+    "storage",
+    "ui",
+    "validation",
+)
 COMPONENT = "python/mcsv_component.py"
 METADATA = ("description.xml", "META-INF/manifest.xml", "Types.xcu", "Filters.xcu")
 FILES = METADATA + (COMPONENT,) + tuple("python/pythonpath/mcsv/" + m + ".py" for m in MODULES)
@@ -28,16 +44,23 @@ def registrations(files):
 
     filter_node = filters.find("./node/node")
     type_node = types.find("./node/node")
+    if filter_node is None or type_node is None:
+        raise ValueError("Не найдено описание фильтра или типа файла MCSV.")
     f, t = properties(filter_node), properties(type_node)
     if not {"IMPORT", "EXPORT", "3RDPARTYFILTER"} <= set((f.get("Flags") or "").split()):
         raise ValueError("В описании фильтра UNO не хватает обязательных флагов.")
-    if not (f["Type"] == type_node.get(OOR + "name") == "org.csvworkspace.mcsv"
-            and t["PreferredFilter"] == filter_node.get(OOR + "name") == "MCSV Workspace"
-            and t["Extensions"] == "mcsv"
-            and t["DetectService"] == f["FilterService"] == "org.csvworkspace.MCSVFilter"):
+    if not (
+        f.get("Type") == type_node.get(OOR + "name") == "org.csvworkspace.mcsv"
+        and t.get("PreferredFilter") == filter_node.get(OOR + "name") == "MCSV Workspace"
+        and t.get("Extensions") == "mcsv"
+        and t.get("DetectService") == f.get("FilterService") == "org.csvworkspace.MCSVFilter"
+    ):
         raise ValueError("Фильтр UNO и тип файла зарегистрированы несогласованно.")
     description = ET.fromstring(files["description.xml"])
-    return description.find("{*}version").attrib["value"]
+    version = description.find("{*}version")
+    if version is None or not version.get("value"):
+        raise ValueError("В description.xml отсутствует версия расширения.")
+    return version.get("value")
 
 
 def build(root=ROOT):
@@ -71,9 +94,17 @@ def main() -> None:
     try:
         version, path = build()
     except OSError as exc:
-        raise SystemExit(f"Ошибка сборки. Проверьте доступ к файлу {exc.filename or ROOT}.") from None
-    except (SyntaxError, ET.ParseError) as exc:
-        raise SystemExit(f"Ошибка синтаксиса в исходных файлах. Строка {exc.lineno}.") from None
+        raise SystemExit(
+            f"Ошибка сборки. Проверьте доступ к файлу {exc.filename or ROOT}."
+        ) from None
+    except ET.ParseError as exc:
+        raise SystemExit(f"Ошибка XML в строке {exc.position[0]}.") from None
+    except SyntaxError as exc:
+        raise SystemExit(
+            f"Ошибка синтаксиса в файле {exc.filename}, строка {exc.lineno}."
+        ) from None
+    except UnicodeError:
+        raise SystemExit("Ошибка сборки. Проверьте кодировку UTF-8 исходных файлов.") from None
     except ValueError as exc:
         raise SystemExit(f"Ошибка сборки. {exc}") from None
     print(f"Собрано расширение MCSV Workspace {version}")

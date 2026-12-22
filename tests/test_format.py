@@ -25,25 +25,32 @@ class FormatTests(unittest.TestCase):
             dict(manifest.new_sheet("Первый"), file="Й.csv"),
             dict(manifest.new_sheet("Второй"), file="и\u0306.csv"),
         ]
-        with self.assertRaisesRegex(FormatError,"Повторяющееся"):
+        with self.assertRaisesRegex(FormatError, "Повторяющееся"):
             manifest.validate(data)
 
     def test_json_errors_use_russian_and_include_position(self):
         with self.assertRaisesRegex(FormatError, "строку 2, столбец 1"):
             manifest.decode(b"{\n]")
-        with self.assertRaisesRegex(FormatError,"UTF-8"):
+        with self.assertRaisesRegex(FormatError, "UTF-8"):
             manifest.decode(b"\xff")
 
     def test_file_errors_never_show_raw_exception_text(self):
         for exc, hint in (
-            (OSError(errno.ENOSPC,"disk full"),"места"),
-            (PermissionError("permission denied"),"доступ"),
-            (FileNotFoundError("not found"),"не найдены"),
-            (csv.Error("malformed CSV"),"кавычки"),
-            (RuntimeError("secret contents"),"журнал"),
+            (OSError(errno.ENOSPC, "disk full"), "места"),
+            (OSError(errno.EROFS, "read-only"), "чтения"),
+            (OSError(errno.ENAMETOOLONG, "name too long"), "длинный путь"),
+            (OSError(errno.EIO, "I/O error"), "диску"),
+            (PermissionError("permission denied"), "доступ"),
+            (FileExistsError("already exists"), "другое имя"),
+            (NotADirectoryError("not a directory"), "папке"),
+            (UnicodeEncodeError("ascii", "я", 0, 1, "invalid"), "кодировке"),
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"), "кодировку"),
+            (FileNotFoundError("not found"), "не найдены"),
+            (csv.Error("malformed CSV"), "кавычки"),
+            (RuntimeError("secret contents"), "журнал"),
         ):
             with self.subTest(exc=exc):
                 message = error_message(exc)
-                self.assertIn(hint,message)
-                self.assertNotIn(str(exc),message)
+                self.assertIn(hint, message)
+                self.assertNotIn(str(exc), message)
         self.assertEqual(error_message(ConflictError("Конфликт")), "Конфликт")

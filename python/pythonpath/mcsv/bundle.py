@@ -43,9 +43,11 @@ def complete_relocation(source, config, baseline, target, target_baseline):
             check_data_aliases(source, source_root)
             check_unchanged(target, target_baseline, target_config)
             check_unchanged(source, baseline, config)
-            if (config["sheets"] != target_config["sheets"]
-                    or default_delimiter(config) != default_delimiter(target_config)
-                    or any(target_baseline.get(k) != v for k, v in baseline.items() if k != "manifest")):
+            if (
+                config["sheets"] != target_config["sheets"]
+                or default_delimiter(config) != default_delimiter(target_config)
+                or any(target_baseline.get(k) != v for k, v in baseline.items() if k != "manifest")
+            ):
                 raise ConflictError("Данные копии отличаются. Исходный набор сохранён.")
             check_legacy_state(source_root)
             remove_obsolete(source_root, config, set(), baseline)

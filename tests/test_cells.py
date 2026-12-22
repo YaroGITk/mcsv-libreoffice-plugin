@@ -21,9 +21,7 @@ class Sheet:
         self.Columns = SimpleNamespace(Count=16000)
 
     def queryContentCells(self, mask):
-        return SimpleNamespace(getRangeAddresses=lambda: [
-            area(c, r, c, r) for c, r in self.values
-        ])
+        return SimpleNamespace(getRangeAddresses=lambda: [area(c, r, c, r) for c, r in self.values])
 
     def getCellRangeByPosition(self, left, top, right, bottom):
         return self
@@ -83,8 +81,10 @@ class CellTests(unittest.TestCase):
             list(cells.sheet_rows(s, True, cancelled=lambda: True))
 
     def test_disjoint_visible_columns_and_rows(self):
-        s = Sheet({(0, 0): "A", (2, 0): "B", (1, 1): "secret", (2, 2): "C"},
-                  [area(x, y, x, y) for x in (0, 2) for y in (0, 2)])
+        s = Sheet(
+            {(0, 0): "A", (2, 0): "B", (1, 1): "secret", (2, 2): "C"},
+            [area(x, y, x, y) for x in (0, 2) for y in (0, 2)],
+        )
         self.assertEqual(list(cells.sheet_rows(s, True)), [["A", "B"], ["", "C"]])
         self.assertNotIn((1, 1), s.reads)
         with self.assertRaises(core.FormatError):

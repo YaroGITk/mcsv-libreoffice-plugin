@@ -1,4 +1,5 @@
 """Проверки событий Calc без установленного Python UNO."""
+
 import logging
 import sys
 import tempfile
@@ -17,21 +18,33 @@ def interfaces(*names):
 
 
 # Подмена UNO действует только при импорте фильтра.
-with patch.dict(sys.modules, {
-    "uno": SimpleNamespace(fileUrlToSystemPath=lambda url: url[5:],
-                           systemPathToFileUrl=lambda path: "file:" + path,
-                           createUnoStruct=lambda name: SimpleNamespace(), ByteSequence=bytes),
-    "unohelper": SimpleNamespace(Base=type("Base", (), {}), ImplementationHelper=Mock),
-    "com": ModuleType("com"), "com.sun": ModuleType("com.sun"),
-    "com.sun.star": ModuleType("com.sun.star"),
-    "com.sun.star.awt": interfaces("XCallback", "XTopWindowListener"),
-    "com.sun.star.document": interfaces("XFilter", "XExporter", "XImporter",
-                                        "XExtendedFilterDetection", "XDocumentEventListener"),
-    "com.sun.star.lang": interfaces("XServiceInfo"),
-    "com.sun.star.util": interfaces("XModifyListener"),
-}):
-    from mcsv_component import MCSVFilter, runtime, ui
+with patch.dict(
+    sys.modules,
+    {
+        "uno": SimpleNamespace(
+            fileUrlToSystemPath=lambda url: url[5:],
+            systemPathToFileUrl=lambda path: "file:" + path,
+            createUnoStruct=lambda name: SimpleNamespace(),
+            ByteSequence=bytes,
+        ),
+        "unohelper": SimpleNamespace(Base=type("Base", (), {}), ImplementationHelper=Mock),
+        "com": ModuleType("com"),
+        "com.sun": ModuleType("com.sun"),
+        "com.sun.star": ModuleType("com.sun.star"),
+        "com.sun.star.awt": interfaces("XCallback", "XTopWindowListener"),
+        "com.sun.star.document": interfaces(
+            "XFilter",
+            "XExporter",
+            "XImporter",
+            "XExtendedFilterDetection",
+            "XDocumentEventListener",
+        ),
+        "com.sun.star.lang": interfaces("XServiceInfo"),
+        "com.sun.star.util": interfaces("XModifyListener"),
+    },
+):
     from mcsv import session as sessions
+    from mcsv_component import MCSVFilter, runtime, ui
 
 
 class SessionTests(unittest.TestCase):
@@ -53,7 +66,7 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(self.dispose_all)
 
     def dispose_all(self):
-        for s in sessions.SESSIONS[self.start:]:
+        for s in sessions.SESSIONS[self.start :]:
             s.disposing(None)
 
     def session(self):
@@ -79,13 +92,14 @@ class SessionTests(unittest.TestCase):
                 data, mapping, widths, rows = self._export_sheets([False, True, False], copy)
                 self.assertEqual(list(mapping), ["sheet0", "sheet1", "sheet2"])
                 self.assertEqual(len(widths), len(rows))
-                self.assertEqual([item.get("visible", True) for item in data["sheets"]],
-                                 [False, True, False])
+                self.assertEqual(
+                    [item.get("visible", True) for item in data["sheets"]], [False, True, False]
+                )
                 self.assertNotIn("visible", data["sheets"][1])
 
     def test_no_visible_sheet_rejected(self):
         with self.assertRaises(core.FormatError):
-            self._export_sheets([False,False], True)
+            self._export_sheets([False, False], True)
 
     def test_registration_failure_does_not_retain_document(self):
         for first in (True, False):
@@ -156,8 +170,10 @@ class SessionTests(unittest.TestCase):
         session = self.session()
         plan = core.prepare_save(self.path, self.config, [[["updated"]]])
         session.pending = sessions.PendingSave(plan, {}, {}, None, False, "OnSave")
-        with patch.object(save, "atomic_write", side_effect=OSError("disk full")), \
-                self.assertLogs("mcsv", "ERROR"):
+        with (
+            patch.object(save, "atomic_write", side_effect=OSError("disk full")),
+            self.assertLogs("mcsv", "ERROR"),
+        ):
             self.event(session, "OnSaveDone")
         self.doc.setModified.assert_called_with(True)
         self.assertIsNone(session.pending)
@@ -188,7 +204,10 @@ class SessionTests(unittest.TestCase):
         self.doc.Sheets.getElementNames.return_value = ("Default",)
         loader = MCSVFilter(self.ctx)
         loader.setTargetDocument(self.doc)
-        with patch.object(runtime, "sync_properties"), patch.object(runtime, "code_name", return_value="id"):
+        with (
+            patch.object(runtime, "sync_properties"),
+            patch.object(runtime, "code_name", return_value="id"),
+        ):
             self.assertTrue(loader.load(str(path), {"ReadOnly": True}))
         session = sessions.get_session(self.doc)
         self.assertIsNone(session.relocate_to)
@@ -231,7 +250,9 @@ class SessionTests(unittest.TestCase):
         target = core.bundle_path(self.path)
         core.save_workspace(target, self.config, [[["other"]]])
         with self.assertRaises(core.ConflictError):
-            core.complete_relocation(self.path, self.config, self.baseline, target, core.fingerprint(target))
+            core.complete_relocation(
+                self.path, self.config, self.baseline, target, core.fingerprint(target)
+            )
         self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
 
     def test_modified_doc_delays_transfer(self):
@@ -252,20 +273,26 @@ class SessionTests(unittest.TestCase):
             self.assertFalse(f.cancelled)
 
     def test_bounded_diagnostics_and_delimiter(self):
-        self.assertTrue(any(isinstance(h, logging.handlers.RotatingFileHandler)
-                            and h.maxBytes > 0 for h in runtime.LOG.handlers))
+        self.assertTrue(
+            any(
+                isinstance(h, logging.handlers.RotatingFileHandler) and h.maxBytes > 0
+                for h in runtime.LOG.handlers
+            )
+        )
         self.assertEqual(core.delimiter_value("TAB"), "\t")
         self.assertEqual(core.delimiter_value("\\t"), "\t")
         self.assertEqual(core.delimiter_value(","), ",")
-
 
     def test_settings_retry_invalid_delimiter_and_dispose_dialog(self):
         model, dialog, toolkit, field = Mock(), Mock(), Mock(), Mock()
         dialog.execute.side_effect = [1, 1]
         dialog.getControl.return_value = field
         field.getText.side_effect = ['"', "Табуляция"]
-        with patch.object(ui, "service", side_effect=[model, dialog, toolkit]), \
-                patch.object(ui, "message") as alert, patch.object(ui, "center_dialog"):
+        with (
+            patch.object(ui, "service", side_effect=[model, dialog, toolkit]),
+            patch.object(ui, "message") as alert,
+            patch.object(ui, "center_dialog"),
+        ):
             self.assertEqual(ui.workspace_settings(self.ctx), "\t")
         alert.assert_called_once()
         dialog.dispose.assert_called_once()
@@ -276,8 +303,10 @@ class SessionTests(unittest.TestCase):
         self.doc.getArgs.return_value = ()
         f.setSourceDocument(self.doc)
         target = self.folder / "cancel.mcsv"
-        with patch.object(runtime, "document_default", return_value=";"), \
-                patch.object(ui, "workspace_settings", return_value=None):
+        with (
+            patch.object(runtime, "document_default", return_value=";"),
+            patch.object(ui, "workspace_settings", return_value=None),
+        ):
             self.assertFalse(f.filter([SimpleNamespace(Name="URL", Value="file:" + str(target))]))
         self.assertFalse(target.exists())
         self.assertIsNone(sessions.get_session(self.doc))
@@ -285,8 +314,10 @@ class SessionTests(unittest.TestCase):
     def test_dialog_cancel_and_confirm_focus(self):
         model, dialog, toolkit = Mock(), Mock(), Mock()
         dialog.execute.return_value = 0
-        with patch.object(ui, "service", side_effect=[model, dialog, toolkit]), \
-                patch.object(ui, "center_dialog"):
+        with (
+            patch.object(ui, "service", side_effect=[model, dialog, toolkit]),
+            patch.object(ui, "center_dialog"),
+        ):
             self.assertIsNone(ui.workspace_settings(self.ctx))
         dialog.dispose.assert_called_once()
         focus = ui.InitialFocus(dialog)
@@ -311,7 +342,10 @@ class SessionTests(unittest.TestCase):
         session.reload_required = True
         dispatcher = Mock()
         dispatcher.executeDispatch.return_value = False
-        with patch.object(ui, "service", return_value=dispatcher), self.assertRaises(core.FormatError):
+        with (
+            patch.object(ui, "service", return_value=dispatcher),
+            self.assertRaises(core.FormatError),
+        ):
             session.reload_saved_document()
         self.assertTrue(session.reload_required)
 
@@ -327,13 +361,27 @@ class SessionTests(unittest.TestCase):
         props.addProperty.assert_any_call(runtime.DEFAULT_PROPERTY, 128, "TAB")
         self.doc.setModified.assert_called_once_with(False)
 
+    def test_filter_dialog_does_not_leak_system_error(self):
+        exporter = MCSVFilter(self.ctx)
+        exporter.setSourceDocument(self.doc)
+        self.doc.getArgs.return_value = []
+        args = [SimpleNamespace(Name="URL", Value=self.doc.URL)]
+        with (
+            patch.object(exporter, "save", side_effect=PermissionError("Access denied")),
+            patch.object(ui, "message") as alert,
+            self.assertLogs("mcsv", "ERROR"),
+        ):
+            self.assertFalse(exporter.filter(args))
+        message = alert.call_args.args[1]
+        self.assertIn("Нет доступа", message)
+        self.assertNotIn("Access denied", message)
 
     def test_log_truncation_excludes_exception_contents(self):
         path = self.folder / "test.log"
         handler = runtime._LimitedLog(path, maxBytes=64, backupCount=0, encoding="utf-8")
         try:
             for i in range(30):
-                handler.emit(logging.makeLogRecord({"msg": "routine diagnostic %d" % i}))
+                handler.emit(logging.makeLogRecord({"msg": f"Запись {i}"}))
             try:
                 raise ValueError("private.csv")
             except ValueError:

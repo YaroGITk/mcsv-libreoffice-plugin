@@ -110,8 +110,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             ui.message(
                 self.ctx,
                 "Данные сохранены, но завершить перенос или переоткрытие не удалось.\n"
-                "Оформление на экране может отличаться от сохранённого CSV.\n"
-                + error_message(exc),
+                "Оформление на экране может отличаться от сохранённого CSV.\n" + error_message(exc),
                 self.parent(),
             )
         finally:
@@ -161,13 +160,20 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         try:
             self.doc.storeAsURL(
                 uno.systemPathToFileUrl(str(target)),
-                (prop("FilterName", runtime.FILTER), prop("Overwrite", False),
-                 prop("FilterData", (prop("BundleRelocation", True),))),
+                (
+                    prop("FilterName", runtime.FILTER),
+                    prop("Overwrite", False),
+                    prop("FilterData", (prop("BundleRelocation", True),)),
+                ),
             )
         finally:
             self.relocation = None
-        if (not target.is_file() or not core.same_path(runtime.local_path(self.doc.URL), target)
-                or not core.same_path(self.path, target) or self.doc.isModified()):
+        if (
+            not target.is_file()
+            or not core.same_path(runtime.local_path(self.doc.URL), target)
+            or not core.same_path(self.path, target)
+            or self.doc.isModified()
+        ):
             raise core.FormatError("Не удалось подтвердить перенос. Исходный файл сохранён.")
         self.relocate_to = None
         core.complete_relocation(source, source_config, source_baseline, target, self.baseline)
@@ -224,13 +230,19 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             runtime.LOG.exception("Не удалось завершить сохранение MCSV")
             if success:
                 try:
-                    if self.doc.URL and core.same_path(runtime.local_path(self.doc.URL), operation.plan.path):
+                    if self.doc.URL and core.same_path(
+                        runtime.local_path(self.doc.URL), operation.plan.path
+                    ):
                         self.doc.setModified(True)
                 except Exception:
                     runtime.LOG.exception("Не удалось пометить документ как изменённый")
             if not runtime.hidden(self.doc):
-                ui.message(self.ctx, "Сохранение не подтверждено. Проверьте .mcsv и CSV перед коммитом.\n"
-                           + error_message(exc), self.parent())
+                ui.message(
+                    self.ctx,
+                    "Сохранение не подтверждено. Проверьте .mcsv и CSV перед коммитом.\n"
+                    + error_message(exc),
+                    self.parent(),
+                )
         finally:
             self.pending = None
 

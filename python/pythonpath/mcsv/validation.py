@@ -1,33 +1,31 @@
 """Общие правила форматов MCSV v1 и v2."""
 
 import codecs
+
 from .errors import FormatError
 
 FORMAT = "mcsv"
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_FIELD_CHARS = 8 * 1024 * 1024
 
-def validate_name(name):
+
+def validate_name(name) -> str:
     if not isinstance(name, str) or not name.strip() or len(name) > 255:
         raise FormatError("Имя листа должно содержать от 1 до 255 символов.")
     if any(c in name for c in ":\\/?*[]") or name.startswith("'") or name.endswith("'"):
-        raise FormatError(
-            "Уберите из имени листа символы : \\ / ? * [ ] или апостроф по краям."
-        )
+        raise FormatError("Уберите из имени листа символы : \\ / ? * [ ] или апостроф по краям.")
     if any(ord(c) < 32 for c in name):
         raise FormatError("Имя листа содержит управляющий символ.")
     return name
 
 
-def validate_delimiter(value):
+def validate_delimiter(value) -> str:
     if not isinstance(value, str) or len(value) != 1 or value in '\r\n\x00"':
-        raise FormatError(
-            "Выберите один символ, кроме двойной кавычки, переноса строки и NUL."
-        )
+        raise FormatError("Выберите один символ, кроме двойной кавычки, переноса строки и NUL.")
     return value
 
 
-def validate_encoding(encoding):
+def validate_encoding(encoding) -> None:
     try:
         codecs.lookup(encoding)
         "".encode(encoding)
@@ -36,7 +34,7 @@ def validate_encoding(encoding):
         raise FormatError("Нужна текстовая кодировка CSV.") from exc
 
 
-def sheet_list(data, version):
+def sheet_list(data, version: int) -> list:
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise FormatError("Это не конфигурация MCSV.")
     if type(data.get("version")) is not int or data["version"] != version:
@@ -47,7 +45,7 @@ def sheet_list(data, version):
     return sheets
 
 
-def validate_item(item):
+def validate_item(item) -> str:
     if not isinstance(item, dict):
         raise FormatError("Некорректное описание листа.")
     validate_delimiter(item.get("delimiter"))

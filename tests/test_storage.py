@@ -23,8 +23,10 @@ class StorageTests(unittest.TestCase):
         self.csv = core.data_root(self.p) / "Лист.csv"
 
     def tree(self):
-        return {p.relative_to(self.folder): p.read_bytes() if p.is_file() else None
-                for p in self.folder.rglob("*")}
+        return {
+            p.relative_to(self.folder): p.read_bytes() if p.is_file() else None
+            for p in self.folder.rglob("*")
+        }
 
     def test_legacy_journal_never_replayed_or_deleted(self):
         hidden = self.csv.parent.parent
@@ -88,7 +90,6 @@ class StorageTests(unittest.TestCase):
         core.save_workspace(self.p, data, rows, before)
         self.assertEqual(self.csv.read_bytes(), original)
         self.assertEqual(core.read_workspace(self.p)[1], rows)
-        # A delimiter change must still rewrite the original rows.
         data["sheets"][0]["delimiter"] = ","
         core.save_workspace(self.p, data, rows, core.fingerprint(self.p))
         self.assertIn(b"one,001", self.csv.read_bytes())
@@ -100,8 +101,10 @@ class StorageTests(unittest.TestCase):
             with self.subTest(encoding=encoding):
                 self.cfg["sheets"][0]["encoding"] = encoding
                 core.save_workspace(self.p, self.cfg, [rows])
-                self.assertEqual(self.csv.read_bytes(),
-                                 'ёж;"a;b"\r\n"текст\nв кавычках";001\r\n'.encode(encoding))
+                self.assertEqual(
+                    self.csv.read_bytes(),
+                    'ёж;"a;b"\r\n"текст\nв кавычках";001\r\n'.encode(encoding),
+                )
                 self.assertEqual(core.read_workspace(self.p)[1], [rows])
 
     def test_sheet_rename_and_removal_do_not_leave_old_data(self):
@@ -113,7 +116,10 @@ class StorageTests(unittest.TestCase):
 
     def test_csv_replace_failure_leaves_original_and_cleans_only_own_temp(self):
         before = self.tree()
-        with patch.object(os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+        with (
+            patch.object(os, "replace", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
             core.save_workspace(self.p, self.d, [[["edit"]]])
         self.assertEqual(before, self.tree())
         core.save_workspace(self.p, self.d, [[["next"]]])
@@ -142,7 +148,10 @@ class StorageTests(unittest.TestCase):
         def edit_during_write(fd):
             self.csv.write_bytes(b"external")
 
-        with patch.object(os, "fsync", side_effect=edit_during_write), self.assertRaises(core.ConflictError):
+        with (
+            patch.object(os, "fsync", side_effect=edit_during_write),
+            self.assertRaises(core.ConflictError),
+        ):
             core.save_workspace(self.p, self.d, [[["mine"]]])
         self.assertEqual(self.csv.read_bytes(), b"external")
         self.assertEqual(list(self.csv.parent.iterdir()), [self.csv])
@@ -301,7 +310,6 @@ class StorageTests(unittest.TestCase):
             core.fingerprint(self.p, data)
             self.assertEqual(check.call_count, 50)
 
-
     def test_old_v2_without_directory_and_default_delimiter(self):
         config = dict(self.d)
         config.pop("data_directory")
@@ -371,9 +379,15 @@ class StorageTests(unittest.TestCase):
             reader.close()
 
     def test_invalid_manifest_entries(self):
-        for change in ({"file": "../A.csv"}, {"file": "x/y.csv"}, {"name": ""},
-                       {"delimiter": '"'}, {"encoding": None}, {"encoding": "unknown"},
-                       {"visible": 0}):
+        for change in (
+            {"file": "../A.csv"},
+            {"file": "x/y.csv"},
+            {"name": ""},
+            {"delimiter": '"'},
+            {"encoding": None},
+            {"encoding": "unknown"},
+            {"visible": 0},
+        ):
             item = dict(self.d["sheets"][0], **change)
             with self.subTest(change=change), self.assertRaises(core.FormatError):
                 core.validate(dict(self.d, sheets=[item]))

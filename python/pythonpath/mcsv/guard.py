@@ -1,4 +1,5 @@
 """Блокировка и проверка конфликтов при сохранении набора."""
+
 import os
 from pathlib import Path
 
@@ -76,11 +77,7 @@ def check_unchanged(path, expected, data=None):
         actual = fingerprint(path, data)
     except (OSError, FormatError) as exc:
         raise ConflictError("Не удалось проверить файлы набора. " + error_message(exc)) from exc
-    changed = [
-        key
-        for key in set(expected) | set(actual)
-        if expected.get(key) != actual.get(key)
-    ]
+    changed = [key for key in set(expected) | set(actual) if expected.get(key) != actual.get(key)]
     if changed:
         labels = [
             "конфигурация .mcsv" if key == "manifest" else key.split(":", 1)[1]
@@ -96,11 +93,7 @@ def check_unchanged(path, expected, data=None):
 
 def check_data_aliases(path, root):
     for other in Path(path).parent.iterdir():
-        if (
-            other == Path(path)
-            or not other.is_file()
-            or other.suffix.lower() != ".mcsv"
-        ):
+        if other == Path(path) or not other.is_file() or other.suffix.lower() != ".mcsv":
             continue
         try:
             candidate = peek_manifest(other)

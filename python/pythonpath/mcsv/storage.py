@@ -8,8 +8,9 @@ import os
 import shutil
 import tempfile
 import threading
+from collections.abc import Iterator
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import BinaryIO
 
 from . import legacy, validation
 from .errors import ConflictError, FormatError, error_message
@@ -49,9 +50,7 @@ def hide_data_directory(path: Path) -> None:
     kernel.SetFileAttributesW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
     kernel.SetFileAttributesW.restype = wintypes.BOOL
     attrs = kernel.GetFileAttributesW(str(path))
-    if attrs == 0xFFFFFFFF or not kernel.SetFileAttributesW(
-        str(path), (attrs & ~0x80) | 0x2
-    ):
+    if attrs == 0xFFFFFFFF or not kernel.SetFileAttributesW(str(path), (attrs & ~0x80) | 0x2):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
@@ -109,7 +108,9 @@ def directory_digests(root, entries):
     if root.is_dir():
         for file in root.iterdir():
             if file.is_symlink() or not file.is_file():
-                raise ConflictError("В каталоге данных есть вложенная папка или ссылка: " + file.name)
+                raise ConflictError(
+                    "В каталоге данных есть вложенная папка или ссылка: " + file.name
+                )
             if file.name not in known:
                 result["extra:" + file.name] = True
     for name in known:
@@ -150,7 +151,7 @@ def read_state(path):
 
 def iter_sheet(path: Path, item: dict) -> Iterator[list[str]]:
     try:
-        with open(path, "r", encoding=item["encoding"], newline="") as stream:
+        with open(path, encoding=item["encoding"], newline="") as stream:
             reader = csv.reader(stream, delimiter=item["delimiter"], quotechar='"', strict=True)
             while True:
                 # Лимит общий для процесса. Возвращаем его до передачи строки в Calc.
@@ -164,7 +165,9 @@ def iter_sheet(path: Path, item: dict) -> Iterator[list[str]]:
                     return
                 yield row
     except (OSError, UnicodeError, LookupError, csv.Error) as exc:
-        raise FormatError(f"Не удалось прочитать лист «{item['name']}». {error_message(exc)}") from exc
+        raise FormatError(
+            f"Не удалось прочитать лист «{item['name']}». {error_message(exc)}"
+        ) from exc
 
 
 def csv_path(path, data: dict, item: dict) -> Path:

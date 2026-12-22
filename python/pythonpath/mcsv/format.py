@@ -12,11 +12,12 @@ from .validation import validate_delimiter, validate_name
 
 VERSION = 2
 
-def filename_key(value):
+
+def filename_key(value: str) -> str:
     return unicodedata.normalize("NFC", value).casefold()
 
 
-def new_config():
+def new_config() -> dict:
     return {"format": validation.FORMAT, "version": VERSION, "sheets": []}
 
 
@@ -29,7 +30,7 @@ def new_sheet(name="Лист1", delimiter=";"):
     }
 
 
-def filename(name):
+def filename(name: str) -> str:
     value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .") or "Лист"
     if value.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL"} | {
         "COM" + str(i) for i in range(1, 10)
@@ -41,7 +42,7 @@ def filename(name):
     return value + ".csv"
 
 
-def normalize(config, previous=None):
+def normalize(config: dict, previous=None) -> dict:
     existing = previous if previous and previous["version"] == 2 else {}
     known = {filename_key(item["name"]): item for item in existing.get("sheets", [])}
     reserved = {filename_key(item["file"]) for item in known.values()}
@@ -59,9 +60,11 @@ def normalize(config, previous=None):
         entry["encoding"] = old["encoding"]
         if "visible" in old:
             entry["visible"] = old["visible"]
-        base = prior["file"] if prior else filename(old["name"])
+        base = prior["file"] if prior else entry["file"]
         candidate, index = base, 2
-        while filename_key(candidate) in used or (not prior and filename_key(candidate) in reserved):
+        while filename_key(candidate) in used or (
+            not prior and filename_key(candidate) in reserved
+        ):
             candidate = base[:-4] + "-" + str(index) + ".csv"
             index += 1
         entry["file"] = candidate
@@ -71,14 +74,18 @@ def normalize(config, previous=None):
 
 
 def _csv_name(file):
-    if (not isinstance(file, str) or file != Path(file).name
-            or any(c in file for c in "/\\:\x00")
-            or not file.endswith(".csv") or file in (".csv", "..csv")):
+    if (
+        not isinstance(file, str)
+        or file != Path(file).name
+        or any(c in file for c in "/\\:\x00")
+        or not file.endswith(".csv")
+        or file in (".csv", "..csv")
+    ):
         raise FormatError("В конфигурации допустимы только имена CSV, без путей.")
     return filename_key(file)
 
 
-def validate(data):
+def validate(data) -> dict:
     if isinstance(data, dict) and data.get("version") == 1:
         return legacy.validate(data)
     sheets = validation.sheet_list(data, VERSION)
@@ -115,7 +122,7 @@ def decode(raw):
         ) from exc
 
 
-def encode(data):
+def encode(data: dict) -> bytes:
     validate(data)
     raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     if len(raw) > validation.MAX_MANIFEST_BYTES:
@@ -123,11 +130,11 @@ def encode(data):
     return raw
 
 
-def delimiter_value(value):
+def delimiter_value(value) -> str:
     return validate_delimiter("\t" if value in ("TAB", "\\t") else value)
 
 
-def default_delimiter(config):
+def default_delimiter(config: dict) -> str:
     value = config.get("default_delimiter")
     if value is None:
         entries = config.get("sheets", [])
