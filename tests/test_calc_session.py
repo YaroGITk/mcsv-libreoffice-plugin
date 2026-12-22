@@ -69,9 +69,10 @@ class CalcSessionTests(unittest.TestCase):
         sheet.getCellByPosition(0, 0).String = value
         return doc
 
-    def assert_export(self, manifest, expected):
+    def assert_export(self, manifest, expected, hidden=()):
         data = json.loads(manifest.read_text(encoding="utf-8"))
         self.assertEqual([item["name"] for item in data["sheets"]], list(expected))
+        self.assertEqual([s["name"] for s in data["sheets"] if not s.get("visible", True)], list(hidden))
         root = manifest.parent / ".mcsv" / manifest.name
         self.assertEqual(data["data_directory"], manifest.name)
         self.assertEqual(set(root.iterdir()), {root / (name + ".csv") for name in expected})
@@ -83,7 +84,7 @@ class CalcSessionTests(unittest.TestCase):
             if path.is_file() and not path.name.startswith(".~lock"):
                 self.assertNotIn(b"SECRET", path.read_bytes())
 
-    def test_hidden_data_requires_a_new_destination(self):
+    def test_hidden_sheet_round_trip_and_column_protection(self):
         from com.sun.star.io import IOException
 
         original = self.new_book("Keep")
@@ -102,21 +103,47 @@ class CalcSessionTests(unittest.TestCase):
         self.assertFalse(doc.Sheets.getByName("Draft").IsVisible)
         sheet = doc.Sheets.getByName("Shared")
         sheet.getCellByPosition(0, 0).String = "Changed"
-        with self.assertRaises(IOException):
-            doc.store()
-        doc.Sheets.getByName("Draft").IsVisible = True
+        doc.store()
+        self.assert_export(manifest, {"Shared": [["Changed", "Hidden column"]], "Draft": [["Hidden sheet"]]}, ["Draft"])
         sheet.Columns.getByIndex(1).IsVisible = False
         with self.assertRaises(IOException):
             doc.store()
-        doc.Sheets.getByName("Draft").IsVisible = False
         copy_folder = self.folder / "visible"
         copy_folder.mkdir()
         copy = copy_folder / "visible.mcsv"
         doc.storeToURL(copy.as_uri(), self.options)
-        self.assert_export(copy, {"Shared": [["Changed"]]})
+        self.assert_export(copy, {"Shared": [["Changed"]], "Draft": [["Hidden sheet"]]}, ["Draft"])
         doc.close(True)
-        self.assert_export(manifest, {"Shared": [["Keep", "Hidden column"]], "Draft": [["Hidden sheet"]]})
+        self.assert_export(manifest, {"Shared": [["Changed", "Hidden column"]], "Draft": [["Hidden sheet"]]}, ["Draft"])
         self.assertEqual(json.loads(manifest.read_text(encoding="utf-8")), saved)
+
+    def test_toggle_first_and_last_tab_without_rewriting_csv(self):
+        doc = self.new_book("001")
+        doc.Sheets.insertNewByName("Middle", 1)
+        doc.Sheets.insertNewByName("Last", 2)
+        doc.Sheets.getByName("Last").getCellByPosition(0, 0).String = "Last value"
+        doc.Sheets.getByName("Shared").IsVisible = False
+        path = self.folder / "tabs.mcsv"
+        doc.storeToURL(path.as_uri(), self.options)
+        doc.close(True)
+        rows = {"Shared": [["001"]], "Middle": [], "Last": [["Last value"]]}
+        self.assert_export(path, rows, ["Shared"])
+        root = self.folder / ".mcsv" / path.name
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()}
+
+        book = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
+        self.assertFalse(book.Sheets.getByName("Shared").IsVisible)
+        book.Sheets.getByName("Shared").IsVisible = True
+        book.Sheets.getByName("Last").IsVisible = False
+        book.store()
+        book.close(True)
+        self.assert_export(path, rows, ["Last"])
+        self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()})
+        reopened = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
+        self.assertTrue(reopened.Sheets.getByName("Shared").IsVisible)
+        self.assertFalse(reopened.Sheets.getByName("Last").IsVisible)
+        self.assertEqual(reopened.Sheets.getByName("Last").getCellByPosition(0, 0).String, "Last value")
+        reopened.close(True)
 
     def test_two_open_documents_in_one_process(self):
         import uno
@@ -125,9 +152,13 @@ class CalcSessionTests(unittest.TestCase):
         public = self.new_book("Public value")
         private.Sheets.insertNewByName("Other", 1)
         private.Sheets.getByName("Other").getCellByPosition(0, 0).String = "Private only"
-        public.Sheets.insertNewByName("SECRET_TAB", 0)
-        hidden = public.Sheets.getByName("SECRET_TAB")
-        hidden.getCellByPosition(0, 0).String = "SECRET"
+        public.Sheets.insertNewByName("HiddenTab", 0)
+        hidden = public.Sheets.getByName("HiddenTab")
+        hidden.getCellByPosition(0, 0).String = "Own hidden tab"
+        hidden.getCellByPosition(1, 0).String = "SECRET"
+        hidden.getCellByPosition(0, 1).String = "SECRET"
+        hidden.Columns.getByIndex(1).IsVisible = False
+        hidden.Rows.getByIndex(1).IsVisible = False
         hidden.IsVisible = False
         public.Sheets.insertNewByName("Table", 2)
         table = public.Sheets.getByName("Table")
@@ -158,6 +189,7 @@ class CalcSessionTests(unittest.TestCase):
 
         private_rows = {"Shared": [["Private value"]], "Other": [["Private only"]]}
         public_rows = {
+            "HiddenTab": [["Own hidden tab"]],
             "Shared": [["Public value"]],
             "Table": [["Group", "Value"], ["Keep", "First"], ["Keep", "Last"]],
             "Empty": [],
@@ -171,7 +203,7 @@ class CalcSessionTests(unittest.TestCase):
             folder.mkdir()
             manifest = folder / (name + ".mcsv")
             doc.storeToURL(manifest.as_uri(), self.options)
-            self.assert_export(manifest, expected)
+            self.assert_export(manifest, expected, ["HiddenTab"] if doc is public else [])
 
         target = self.folder / "export.mcsv"
         public.storeAsURL(target.as_uri(), self.options)
@@ -180,7 +212,7 @@ class CalcSessionTests(unittest.TestCase):
             if moved.is_file() and not target.exists():
                 break
             time.sleep(0.1)
-        self.assert_export(moved, public_rows)
+        self.assert_export(moved, public_rows, ["HiddenTab"])
         self.assertFalse(target.exists())
         self.assertFalse((self.folder / ".mcsv").exists())
         private.close(True)

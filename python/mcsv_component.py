@@ -134,15 +134,19 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         config = core.new_config()
         config['default_delimiter'] = delimiter
         mapping, widths, rows = {}, {}, []
-        for sheet in runtime.visible_sheets(self.doc, is_copy):
+        sheets = self.doc.Sheets
+        for index in range(sheets.Count):
             if self.cancelled:
                 raise cells.Cancelled()
+            sheet = sheets.getByIndex(index)
             key = runtime.code_name(sheet)
             if key in mapping:
                 sheet.CodeName = 'mcsv_' + core.new_id()
                 key = runtime.code_name(sheet)
             known = session.mapping.get(key) if session else None
             item = core.new_sheet(sheet.Name, runtime.sheet_delimiter(self.doc, sheet, known, delimiter))
+            if not sheet.IsVisible:
+                item['visible'] = False
             if known:
                 item['encoding'] = known['encoding']
             config['sheets'].append(item)
@@ -150,7 +154,7 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
             shape = session.widths.get(key, ()) if session else ()
             widths[key] = shape
             rows.append(cells.sheet_rows(sheet, is_copy, shape, lambda: self.cancelled))
-        if not rows:
+        if not any(item.get('visible', True) for item in config['sheets']):
             raise core.FormatError('В документе нет видимых листов для экспорта.')
         return config, mapping, widths, rows
 
@@ -166,11 +170,10 @@ class MCSVFilter(unohelper.Base, XFilter, XImporter, XExporter, XExtendedFilterD
         delimiter = self._settings(session, args)
         if delimiter is None:
             raise cells.Cancelled()
-        relocation = None
-        if is_copy and core.bundle_path(path) != Path(path):
-            relocation = core.bundle_path(path)
-            if relocation.exists():
-                raise core.FormatError('В папке набора уже есть файл: ' + str(relocation))
+        target = core.bundle_path(path) if is_copy else Path(path)
+        relocation = target if target != Path(path) else None
+        if relocation and relocation.exists():
+            raise core.FormatError('В папке набора уже есть файл: ' + str(relocation))
         config, mapping, widths, rows = self._collect(session, is_copy, delimiter)
         expected = session.baseline if not is_copy else None
         plan = core.prepare_save(path, config, rows, expected=expected)

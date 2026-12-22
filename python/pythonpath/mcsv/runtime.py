@@ -9,7 +9,7 @@ from pathlib import Path
 
 import uno
 
-from . import cells, core
+from . import core
 
 FILTER = "MCSV Workspace"
 
@@ -61,15 +61,6 @@ def local_path(url: str) -> str:
             "MCSV поддерживает локальные файлы. Выберите папку на компьютере."
         )
     return str(Path(uno.fileUrlToSystemPath(url)).absolute())
-
-
-def visible_sheets(doc, is_copy):
-    for index in range(doc.Sheets.Count):
-        sheet = doc.Sheets.getByIndex(index)
-        if sheet.IsVisible:
-            yield sheet
-        else:
-            cells.require_copy(is_copy)
 
 
 def code_name(sheet):

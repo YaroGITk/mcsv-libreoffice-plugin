@@ -34,7 +34,7 @@ def write_spreadsheet(path, names, hidden):
 
 @unittest.skipUnless(SOFFICE, "set MCSV_SOFFICE to the soffice executable and build the OXT first")
 class CalcTests(unittest.TestCase):
-    def test_export_and_reopen_selected_ods(self):
+    def test_ods_round_trip_preserves_sheet_visibility(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary).resolve()
             profile = "-env:UserInstallation=" + (folder / "profile").as_uri()
@@ -62,9 +62,10 @@ class CalcTests(unittest.TestCase):
             manifest = bundle / "book.mcsv"
             convert(source, bundle, "mcsv:MCSV Workspace", manifest)
             entries = json.loads(manifest.read_text(encoding="utf-8"))["sheets"]
-            self.assertEqual([entry["name"] for entry in entries], visible)
+            self.assertEqual([entry["name"] for entry in entries], names)
+            self.assertEqual([e["name"] for e in entries if e.get("visible", True)], visible)
             csv_root = bundle / ".mcsv" / manifest.name
-            self.assertEqual(set(csv_root.iterdir()), {csv_root / (name + ".csv") for name in visible})
+            self.assertEqual(set(csv_root.iterdir()), {csv_root / (name + ".csv") for name in names})
             for entry in entries:
                 csv_path = bundle / ".mcsv" / manifest.name / entry["file"]
                 self.assertEqual(csv_path.read_text(encoding="utf-8").strip(), entry["name"])
@@ -72,6 +73,6 @@ class CalcTests(unittest.TestCase):
             convert(manifest, folder, "xlsx:Calc MS Excel 2007 XML", workbook)
             with zipfile.ZipFile(workbook) as archive:
                 sheets = ET.fromstring(archive.read("xl/workbook.xml")).findall(".//{*}sheet")
-            self.assertEqual([sheet.get("name") for sheet in sheets], visible)
-            self.assertTrue(all(sheet.get("state", "visible") == "visible" for sheet in sheets))
+            self.assertEqual([sheet.get("name") for sheet in sheets], names)
+            self.assertEqual([sheet.get("name") for sheet in sheets if sheet.get("state", "visible") == "visible"], visible)
             self.assertEqual(neighbor.read_bytes(), before)

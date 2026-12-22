@@ -5,11 +5,11 @@ from bisect import bisect_left, bisect_right
 from .errors import Cancelled, FormatError
 
 
-def require_copy(is_copy):
+def _require_copy(is_copy):
     if not is_copy:
         raise FormatError(
-            "В документе есть скрытые данные или значения под объединёнными ячейками. "
-            "Покажите данные перед перезаписью или сохраните видимую часть под новым именем."
+            "В документе есть скрытые строки, столбцы или значения под объединёнными ячейками. "
+            "Покажите данные или сохраните копию под новым именем. Скрытые листы войдут в копию."
         )
 
 
@@ -38,7 +38,7 @@ def _layout(sheet, addresses, widths, is_copy):
     rows = _intervals((a.StartRow, a.EndRow) for a in bands)
     cols = _intervals((a.StartColumn, a.EndColumn) for a in bands)
     if rows != [(0, bottom)] or cols != [(0, right)]:
-        require_copy(is_copy)
+        _require_copy(is_copy)
     last_row = _last(rows, 0, len(widths) - 1)
     last_col = _last(cols, 0, max(widths, default=0) - 1)
     for area in addresses:
@@ -59,7 +59,7 @@ def _display(sheet, col, row, is_copy):
     cursor.collapseToMergedArea()
     bounds = cursor.RangeAddress
     if (bounds.StartColumn, bounds.StartRow) != (col, row):
-        require_copy(is_copy)
+        _require_copy(is_copy)
         return ""
     return cell.String
 

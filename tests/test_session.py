@@ -62,6 +62,31 @@ class SessionTests(unittest.TestCase):
     def event(self, session, name):
         session.documentEventOccured(SimpleNamespace(EventName=name, Source=self.doc))
 
+    def _export_sheets(self, flags, is_copy):
+        sheets = [
+            SimpleNamespace(Name=f"Лист{i}", CodeName=f"sheet{i}", IsVisible=visible)
+            for i, visible in enumerate(flags)
+        ]
+        self.doc.Sheets.Count = len(sheets)
+        self.doc.Sheets.getByIndex.side_effect = sheets.__getitem__
+        exporter = MCSVFilter(self.ctx)
+        exporter.setSourceDocument(self.doc)
+        return exporter._collect(None, is_copy, ";")
+
+    def test_hidden_tabs_keep_order_in_export_and_save(self):
+        for copy in (False, True):
+            with self.subTest(copy=copy):
+                data, mapping, widths, rows = self._export_sheets([False, True, False], copy)
+                self.assertEqual(list(mapping), ["sheet0", "sheet1", "sheet2"])
+                self.assertEqual(len(widths), len(rows))
+                self.assertEqual([item.get("visible", True) for item in data["sheets"]],
+                                 [False, True, False])
+                self.assertNotIn("visible", data["sheets"][1])
+
+    def test_no_visible_sheet_rejected(self):
+        with self.assertRaises(core.FormatError):
+            self._export_sheets([False,False], True)
+
     def test_registration_failure_does_not_retain_document(self):
         for first in (True, False):
             self.doc.addModifyListener.side_effect = RuntimeError if first else None

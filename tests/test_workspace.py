@@ -75,6 +75,21 @@ class WorkspaceTests(unittest.TestCase):
         self.path.write_bytes(core.encode(saved))
         self.assertEqual(core.read_manifest(self.path), saved)
 
+    def test_toggle_visibility_preserves_csv_and_clears_stale_flag(self):
+        rows = [[["visible"]], [["hidden"]]]
+        config = core.save_workspace(self.path, self.config, rows)
+        draft = core.data_root(self.path) / "Draft.csv"
+        before = (draft.read_bytes(), draft.stat().st_mtime_ns)
+        for visible in (False, True, False):
+            cfg = core.new_config()
+            cfg["sheets"] = [core.new_sheet("Public"),core.new_sheet("Draft")]
+            if not visible:
+                cfg["sheets"][1]["visible"] = False
+            config = core.save_workspace(self.path, cfg, rows, core.fingerprint(self.path))
+            self.assertEqual(config["sheets"][1].get("visible", True), visible)
+            self.assertEqual(core.read_workspace(self.path), (config,rows))
+            self.assertEqual((draft.read_bytes(), draft.stat().st_mtime_ns), before)
+
     def test_invalid_visibility(self):
         for flags in ((False, False), (True, "false"), (True, 0)):
             with self.subTest(flags=flags):
