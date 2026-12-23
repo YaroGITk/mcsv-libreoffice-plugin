@@ -53,7 +53,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(core.read_workspace(self.p)[1], [[["mine"]]])
 
     def test_unchanged_save_skips_all_replacements(self):
-        with patch.object(save, "atomic_write", side_effect=AssertionError("unexpected write")):
+        with patch.object(save, "staged_write", side_effect=AssertionError("unexpected write")):
             core.save_workspace(self.p, *core.read_workspace(self.p))
 
     def test_one_edit_keeps_manifest_bytes_custom_names_and_other_csv(self):
@@ -65,7 +65,7 @@ class StorageTests(unittest.TestCase):
         self.csv.rename(custom)
         self.p.write_text(json.dumps(data), encoding="utf-8")
         before = self.tree()
-        with patch.object(save, "atomic_write", wraps=core.atomic_write) as write:
+        with patch.object(save, "staged_write", wraps=save.staged_write) as write:
             core.save_workspace(self.p, self.d, [[["edit"]], [["two"]]], core.fingerprint(self.p))
         self.assertEqual([c.args[0] for c in write.call_args_list], [custom])
         before[custom.relative_to(self.folder)] = b"edit\r\n"
@@ -124,14 +124,21 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(before, self.tree())
         core.save_workspace(self.p, self.d, [[["next"]]])
 
-    def test_manifest_failure_does_not_publish_any_csv(self):
+    def test_manifest_staging_failure_does_not_publish_any_csv(self):
         before = self.tree()
         self.d["sheets"].append(core.new_sheet("Added"))
-        with patch.object(os, "replace", side_effect=OSError("denied")), self.assertRaises(OSError):
+        stage = save.staged_write
+
+        def fail_manifest(path, *args, **kwargs):
+            if path == self.p:
+                raise PermissionError("denied")
+            return stage(path, *args, **kwargs)
+
+        with patch.object(save, "staged_write", fail_manifest), self.assertRaises(PermissionError):
             core.save_workspace(self.p, self.d, [[["edit"]], [["new"]]])
         self.assertEqual(before, self.tree())
 
-    def test_late_external_changes_prevent_csv_writes(self):
+    def test_late_external_changes_are_preserved_and_prevent_confirmation(self):
         for path in (self.p, self.csv):
             with self.subTest(path=path):
                 old = path.read_bytes()
@@ -143,6 +150,18 @@ class StorageTests(unittest.TestCase):
                 self.assertIsNone(plan.lease)
                 self.assertEqual(path.read_bytes(), b"external")
                 path.write_bytes(old)
+
+    def test_extra_file_before_confirmation_blocks_cleanup(self):
+        new = dict(self.d, sheets=[core.new_sheet("Renamed")])
+        plan = core.prepare_save(self.p, new, [[["renamed"]]], core.fingerprint(self.p))
+        plan.write_manifest()
+        foreign = self.csv.parent / "notes.txt"
+        foreign.write_bytes(b"external")
+        with self.assertRaisesRegex(core.ConflictError, "notes.txt"):
+            plan.finish()
+        self.assertEqual(foreign.read_bytes(), b"external")
+        self.assertTrue(self.csv.exists())
+        self.assertEqual(core.read_workspace(self.p)[1], [[["renamed"]]])
 
     def test_edit_during_temp_write_stops_replace(self):
         def edit_during_write(fd):
@@ -160,21 +179,96 @@ class StorageTests(unittest.TestCase):
         self.d["sheets"].extend([core.new_sheet("B"), core.new_sheet("C")])
         data = core.save_workspace(self.p, self.d, [[["a"]], [["b"]], [["c"]]])
         data["sheets"].pop()
-        write = core.atomic_write
+        write = save.staged_write
 
         def fail_second(path, *args, **kwargs):
             if path.name == "B.csv":
                 raise OSError("disk full")
             return write(path, *args, **kwargs)
 
-        with patch.object(save, "atomic_write", fail_second), self.assertRaises(OSError):
+        with patch.object(save, "staged_write", fail_second), self.assertRaises(OSError):
             core.save_workspace(self.p, data, [[["A"]], [["B"]]])
-        self.assertEqual(self.csv.read_bytes(), b"A\r\n")
+        self.assertEqual(self.csv.read_bytes(), b"a\r\n")
+        self.assertEqual(len(core.read_manifest(self.p)["sheets"]), 3)
         self.assertEqual(self.csv.with_name("B.csv").read_bytes(), b"b\r\n")
         self.assertEqual(self.csv.with_name("C.csv").read_bytes(), b"c\r\n")
         after = self.tree()
         core.read_state(self.p)
         self.assertEqual(after, self.tree())
+
+    def test_rename_write_failure_keeps_previous_workspace_readable_and_retryable(self):
+        self.d["sheets"].append(core.new_sheet("B"))
+        old = core.save_workspace(self.p, self.d, [[["one"]], [["two"]]])
+        new = dict(old, sheets=[old["sheets"][0], core.new_sheet("Renamed")])
+        before, baseline = self.tree(), core.fingerprint(self.p)
+        rows = [[["edit"]], [["two"]]]
+        replace = os.replace
+
+        def fail_rename(source, target):
+            if Path(target).name == "Renamed.csv":
+                raise OSError("locked")
+            return replace(source, target)
+
+        with patch.object(os, "replace", fail_rename), self.assertRaises(OSError):
+            core.save_workspace(self.p, new, rows, baseline)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(core.read_workspace(self.p)[0], old)
+        core.save_workspace(self.p, new, rows, baseline)
+        self.assertEqual(core.read_workspace(self.p)[1], rows)
+        self.assertFalse((self.csv.parent / "B.csv").exists())
+
+    def test_new_export_failure_does_not_leave_manifest_or_orphan_csv(self):
+        path = self.folder / "out.mcsv"
+        self.cfg["sheets"].append(core.new_sheet("B"))
+        rows = [[["first"]], [["second"]]]
+        replace = os.replace
+        for fail in ("Лист.csv", "B.csv", path.name):
+
+            def refuse(source, target, failed=fail):
+                if Path(target).name == failed:
+                    raise PermissionError("locked")
+                return replace(source, target)
+
+            with self.subTest(fail=fail), patch.object(os, "replace", refuse):
+                before = self.tree()
+                with self.assertRaises(PermissionError):
+                    core.save_workspace(path, self.cfg, rows)
+                self.assertEqual(self.tree(), before)
+        core.save_workspace(path, self.cfg, rows)
+        self.assertEqual(core.read_workspace(path)[1], rows)
+
+    def test_finder_metadata_ignored_but_unknown_files_still_block(self):
+        before = core.fingerprint(self.p)
+        metadata = self.csv.parent / ".DS_Store"
+        metadata.write_bytes(b"finder")
+        core.save_workspace(self.p, self.d, [[["updated"]]], before)
+        self.assertEqual(metadata.read_bytes(), b"finder")
+        self.assertEqual(core.read_workspace(self.p)[1], [[["updated"]]])
+        before = core.fingerprint(self.p)
+        other = self.csv.parent / "notes.txt"
+        other.write_bytes(b"unrelated")
+        with self.assertRaisesRegex(core.ConflictError, "notes.txt"):
+            core.save_workspace(self.p, self.d, [[["blocked"]]], before)
+        self.assertEqual(other.read_bytes(), b"unrelated")
+
+    def test_directory_named_like_finder_metadata_is_not_ignored(self):
+        metadata = self.csv.parent / ".DS_Store"
+        metadata.mkdir()
+        with self.assertRaisesRegex(core.ConflictError, "DS_Store"):
+            core.save_workspace(self.p, self.d, [[["blocked"]]])
+        self.assertTrue(metadata.is_dir())
+
+    def test_discard_never_deletes_externally_modified_csv(self):
+        path = self.folder / "export.mcsv"
+        plan = core.prepare_save(path, self.cfg, [[["new"]]])
+        try:
+            plan.write_manifest(lambda raw: None)
+            csv = plan.root / "Лист.csv"
+            csv.write_bytes(b"external")
+        finally:
+            plan.close()
+        self.assertEqual(csv.read_bytes(), b"external")
+        self.assertFalse(path.exists())
 
     def test_missing_csv_is_not_recreated(self):
         self.csv.unlink()

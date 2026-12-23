@@ -1,6 +1,7 @@
 """Проверки событий Calc без установленного Python UNO."""
 
 import logging
+import os
 import sys
 import tempfile
 import unittest
@@ -89,9 +90,9 @@ class SessionTests(unittest.TestCase):
     def test_hidden_tabs_keep_order_in_export_and_save(self):
         for copy in (False, True):
             with self.subTest(copy=copy):
-                data, mapping, widths, rows = self._export_sheets([False, True, False], copy)
+                data, mapping, layouts, rows = self._export_sheets([False, True, False], copy)
                 self.assertEqual(list(mapping), ["sheet0", "sheet1", "sheet2"])
-                self.assertEqual(len(widths), len(rows))
+                self.assertEqual(len(layouts), len(rows))
                 self.assertEqual(
                     [item.get("visible", True) for item in data["sheets"]], [False, True, False]
                 )
@@ -111,7 +112,7 @@ class SessionTests(unittest.TestCase):
         exporter = MCSVFilter(self.ctx)
         exporter.setSourceDocument(self.doc)
         session = self.session()
-        pending = SimpleNamespace(path=None, mapping={}, widths={})
+        pending = SimpleNamespace(path=None, mapping={}, layouts={})
         for source, is_copy in ((None, True), (pending, True), (session, False), (session, True)):
             for shown in ("1.20", "1,20"):
                 with self.subTest(source=source, is_copy=is_copy, shown=shown):
@@ -188,18 +189,80 @@ class SessionTests(unittest.TestCase):
         self.assertIs(session.pending.plan, plan)
         self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
 
-    def test_csv_error_marks_current_document_modified(self):
+    def test_change_after_filter_marks_document_modified_without_overwriting_external_data(self):
         session = self.session()
         plan = core.prepare_save(self.path, self.config, [[["updated"]]])
+        plan.write_manifest(lambda raw: None)
         session.pending = sessions.PendingSave(plan, {}, {}, None, False, "OnSave")
-        with (
-            patch.object(save, "atomic_write", side_effect=OSError("disk full")),
-            self.assertLogs("mcsv", "ERROR"),
-        ):
+        (plan.root / "Sheet.csv").write_bytes(b"external\n")
+        with self.assertLogs("mcsv", "ERROR"):
             self.event(session, "OnSaveDone")
         self.doc.setModified.assert_called_with(True)
         self.assertIsNone(session.pending)
         self.assertIsNone(plan.lease)
+        self.assertEqual(core.read_workspace(self.path)[1], [[["external"]]])
+
+    def test_retry_after_second_replace_failure_keeps_external_change_protection(self):
+        self.config["sheets"].append(core.new_sheet("Second"))
+        original = [[["old"]], [["old2"]]]
+        self.config = core.save_workspace(self.path, self.config, original)
+        self.baseline = core.fingerprint(self.path)
+        session = self.session()
+        exporter = MCSVFilter(self.ctx)
+        exporter.setSourceDocument(self.doc)
+        rows = [[["new"]], [["new2"]]]
+        plan = core.prepare_save(self.path, self.config, rows, session.baseline)
+        operation = sessions.PendingSave(plan, {}, {}, None, False, "OnSave")
+        replace = os.replace
+
+        def fail_second(source, target):
+            if target.name == "Second.csv":
+                raise PermissionError("locked")
+            return replace(source, target)
+
+        with (
+            patch.object(exporter, "_prepare", return_value=operation),
+            patch.object(os, "replace", fail_second),
+            self.assertRaises(PermissionError),
+        ):
+            exporter.save(str(self.path), {"OutputStream": Mock()})
+        self.assertEqual(core.read_workspace(self.path)[1], [rows[0], original[1]])
+        first = plan.root / "Sheet.csv"
+        ours = first.read_bytes()
+        first.write_bytes(b"external")
+        with self.assertRaises(core.ConflictError):
+            core.prepare_save(self.path, self.config, rows, session.baseline)
+        first.write_bytes(ours)
+        core.save_workspace(self.path, self.config, rows, session.baseline)
+        self.assertEqual(core.read_workspace(self.path)[1], rows)
+
+    def test_second_csv_failure_reaches_filter_before_calc_reports_success(self):
+        session = self.session()
+        before = self.path.read_bytes()
+        self.config["sheets"].append(core.new_sheet("Extra"))
+        output = Mock()
+        exporter = MCSVFilter(self.ctx)
+        exporter.setSourceDocument(self.doc)
+        plan = core.prepare_save(self.path, self.config, [[["edit"]], [["added"]]])
+        operation = sessions.PendingSave(plan, {}, {}, None, False, "OnSave")
+
+        write = save.staged_write
+
+        def fail_second(path, *args, **kwargs):
+            if path.name == "Extra.csv":
+                raise OSError("disk full")
+            return write(path, *args, **kwargs)
+
+        with (
+            patch.object(exporter, "_prepare", return_value=operation),
+            patch.object(save, "staged_write", fail_second),
+            self.assertRaises(OSError),
+        ):
+            exporter.save(str(self.path), {"OutputStream": output})
+        output.writeBytes.assert_not_called()
+        self.assertIsNone(session.pending)
+        self.assertIsNone(plan.lease)
+        self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
 
     def test_calc_output_failure_keeps_old_csv_and_releases_lock(self):
@@ -266,6 +329,20 @@ class SessionTests(unittest.TestCase):
             session.relocate_bundle()
         self.assertFalse(self.path.exists())
         self.assertFalse((self.folder / ".mcsv").exists())
+        self.assertEqual(core.read_workspace(target)[1], [[["old"]]])
+
+    def test_relocation_keeps_finder_metadata(self):
+        target = core.bundle_path(self.path)
+        root = core.data_root(self.path)
+        metadata = root / ".DS_Store"
+        metadata.write_bytes(b"finder")
+        core.save_workspace(target, self.config, [[["old"]]])
+        core.complete_relocation(
+            self.path, self.config, self.baseline, target, core.fingerprint(target)
+        )
+        self.assertEqual(list(root.iterdir()), [metadata])
+        self.assertEqual(metadata.read_bytes(), b"finder")
+        self.assertFalse(self.path.exists())
         self.assertEqual(core.read_workspace(target)[1], [[["old"]]])
 
     def test_differing_destination_never_removes_source(self):
@@ -353,9 +430,13 @@ class SessionTests(unittest.TestCase):
     def test_failed_copy_event_discards_pending_bytes(self):
         session = self.session()
         self.event(session, "OnCopyTo")
-        plan = core.prepare_save(self.path, self.config, [[["discard"]]])
+        target = self.folder / "failed.mcsv"
+        plan = core.prepare_save(target, self.config, [[["discard"]]])
+        plan.write_manifest(lambda raw: None)
+        self.assertTrue(plan.root.is_dir())
         session.pending = sessions.PendingSave(plan, {}, {}, None, True, session.save_event)
         self.event(session, "OnCopyToFailed")
+        self.assertFalse(plan.root.exists())
         self.assertIsNone(session.pending)
         self.assertEqual(core.read_workspace(self.path)[1], [[["old"]]])
 

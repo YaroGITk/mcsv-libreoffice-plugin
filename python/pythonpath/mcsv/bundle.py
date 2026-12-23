@@ -51,7 +51,8 @@ def complete_relocation(source, config, baseline, target, target_baseline):
                 raise ConflictError("Данные копии отличаются. Исходный набор сохранён.")
             check_legacy_state(source_root)
             remove_obsolete(source_root, config, set(), baseline)
-            source_root.rmdir()
+            if not (source_root / ".DS_Store").is_file():
+                source_root.rmdir()
             verify_file(Path(source), baseline["manifest"])
             Path(source).unlink()
     remove_empty_service_dirs(Path(source).parent)

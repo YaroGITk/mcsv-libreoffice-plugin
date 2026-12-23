@@ -30,7 +30,7 @@ def get_session(doc):
 class PendingSave:
     plan: core.PreparedSave
     mapping: dict
-    widths: dict
+    layouts: dict
     relocation: Optional[Path]
     reload: bool
     event: Optional[str]
@@ -40,7 +40,7 @@ class PendingSave:
 
 
 class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback):
-    def __init__(self, ctx, doc, path=None, config=None, mapping=None, baseline=None, widths=None):
+    def __init__(self, ctx, doc, path=None, config=None, mapping=None, baseline=None, layouts=None):
         self.ctx, self.doc = ctx, doc
         self.path, self.config = path, config
         self.mapping = mapping or {}
@@ -52,7 +52,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         self.relocation = None
         self.reload_required = False
         self.relocate_to = None
-        self.widths = widths or {}
+        self.layouts = layouts or {}
         self.baseline = baseline
         self.async_service = ui.service(ctx, "com.sun.star.awt.AsyncCallback")
         doc.addModifyListener(self)
@@ -163,7 +163,6 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
                 (
                     prop("FilterName", runtime.FILTER),
                     prop("Overwrite", False),
-                    prop("FilterData", (prop("BundleRelocation", True),)),
                 ),
             )
         finally:
@@ -184,7 +183,7 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         if not self.doc.URL or not core.same_path(runtime.local_path(self.doc.URL), plan.path):
             return  # storeToURL не меняет исходный документ.
         self.path, self.config = str(plan.path), plan.data
-        self.mapping, self.widths = operation.mapping, operation.widths
+        self.mapping, self.layouts = operation.mapping, operation.layouts
         self.baseline = plan.saved_baseline
         try:
             runtime.sync_properties(self.doc, self.config)
@@ -220,12 +219,28 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
         self.save_event = None
         self._complete_save(operation, name.endswith("Done"))
 
+    def discard_save(self, plan) -> None:
+        try:
+            # При частичной записи учитываем только собственные замены. Внешние правки
+            # по-прежнему должны остановить следующую попытку сохранения.
+            if (
+                self.baseline
+                and self.baseline == plan.baseline
+                and core.same_path(self.path, plan.path)
+            ):
+                for name in plan.written:
+                    key = "csv:" + name
+                    if key in self.baseline:
+                        self.baseline[key] = plan.saved_baseline[key]
+        finally:
+            plan.close()
+
     def _complete_save(self, operation: PendingSave, success: bool) -> None:
         try:
             if success:
                 self._committed(operation)
             else:
-                operation.plan.close()
+                self.discard_save(operation.plan)
         except Exception as exc:
             runtime.LOG.exception("Не удалось завершить сохранение MCSV")
             if success:
@@ -259,4 +274,4 @@ class Session(unohelper.Base, XModifyListener, XDocumentEventListener, XCallback
             SESSIONS.remove(self)
         self.doc = None
         self.mapping.clear()
-        self.widths.clear()
+        self.layouts.clear()

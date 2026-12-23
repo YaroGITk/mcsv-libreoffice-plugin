@@ -92,7 +92,7 @@ def document_default(doc, config):
     )
 
 
-def sheet_delimiter(doc, sheet, known, default):
+def sheet_delimiter(doc, known, default):
     if known is None:
         return core.delimiter_value(default)
     return core.delimiter_value(

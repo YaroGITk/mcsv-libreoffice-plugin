@@ -33,13 +33,22 @@ class BuildTests(unittest.TestCase):
         (self.root / build.COMPONENT).touch()
         self.assertEqual(build.build(self.root)[1].read_bytes(), before)
 
+    def test_successful_build_replaces_stale_versioned_copy(self):
+        version, out = build.build(self.root)
+        versioned = out.with_name(f"{out.stem}-{version}.oxt")
+        versioned.write_bytes(b"old build")
+        build.build(self.root)
+        self.assertEqual(versioned.read_bytes(), out.read_bytes())
+        self.assertEqual(set(out.parent.iterdir()), {out, versioned})
+
     def test_missing_module_preserves_previous_build(self):
-        _, out = build.build(self.root)
+        version, out = build.build(self.root)
         before = out.read_bytes()
         (self.root / build.COMPONENT).unlink()
         with self.assertRaises(FileNotFoundError):
             build.build(self.root)
         self.assertEqual(out.read_bytes(), before)
+        self.assertEqual(out.with_name(f"{out.stem}-{version}.oxt").read_bytes(), before)
 
     def test_packaged_core_runs_without_uno_or_source_checkout(self):
         _, out = build.build(self.root)
@@ -64,6 +73,7 @@ assert "uno" not in sys.modules
     def test_missing_xml_fields_rejected_in_russian(self):
         for name, old, new, expected in (
             ("Types.xcu", b'oor:name="PreferredFilter"', b'oor:name="Wrong"', "тип файла"),
+            ("description.xml", b'<version value="', b'<version value="../', "верси"),
             ("description.xml", b"<version ", b"<wrong ", "версия"),
         ):
             target = self.root / name

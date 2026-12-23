@@ -1,9 +1,42 @@
 """Чтение и заполнение ячеек Calc с учётом видимости."""
 
+import hashlib
+import re
 from array import array
 from bisect import bisect_left, bisect_right
 
 from .errors import Cancelled, FormatError
+
+_NEWLINE = re.compile(r"\r\n?|\n")
+
+
+class SheetLayout:
+    """Ширины записей и типы переносов, которые Calc отображает одинаково."""
+
+    def __init__(self):
+        self.widths = array("I")
+        self.breaks = {}
+
+    def record(self, values):
+        row = len(self.widths)
+        self.widths.append(len(values))
+        for col, value in enumerate(values):
+            if "\r" in value:
+                shown = value.replace("\r\n", "\n").replace("\r", "\n")
+                endings = tuple(_NEWLINE.findall(value))
+                self.breaks[row, col] = (hashlib.sha256(shown.encode()).digest(), endings)
+
+    def field(self, row, col, text):
+        original = self.breaks.get((row, col))
+        if original and hashlib.sha256(text.encode()).digest() == original[0]:
+            endings = iter(original[1])
+            return _NEWLINE.sub(lambda _: next(endings), text)
+        return text
+
+    def track(self, rows):
+        for row in rows:
+            self.record(row)
+            yield row
 
 
 def _require_copy(is_copy):
@@ -65,7 +98,8 @@ def _display(sheet, col, row, is_copy):
     return cell.String
 
 
-def sheet_rows(sheet, is_copy, widths=(), cancelled=None):
+def sheet_rows(sheet, is_copy, layout=None, cancelled=None):
+    widths = layout.widths if layout else ()
     addresses = sheet.queryContentCells(1 | 2 | 4 | 16).getRangeAddresses()
     if not addresses and not widths:
         return
@@ -93,15 +127,17 @@ def sheet_rows(sheet, is_copy, widths=(), cancelled=None):
                 for index in range(left, right):
                     if index % 128 == 0 and cancelled and cancelled():
                         raise Cancelled()
-                    values[index] = _display(sheet, columns[index], row, is_copy)
+                    col = columns[index]
+                    text = _display(sheet, col, row, is_copy)
+                    values[index] = layout.field(row, col, text) if layout else text
                     if values[index]:
                         size = max(size, index + 1)
             yield values[:size]
 
 
 def fill_sheet(sheet, rows, cancelled=None):
-    """Сохраняет длину каждой строки для повторной записи пустых полей."""
-    widths = array("I")
+    layout = SheetLayout()
+    widths = layout.widths
     max_rows, max_cols = sheet.Rows.Count, sheet.Columns.Count
     chunk = []
     width = 0
@@ -122,8 +158,8 @@ def fill_sheet(sheet, rows, cancelled=None):
             flush(len(widths) - len(chunk))
             chunk.clear()
             width = 0
-        widths.append(len(row))
+        layout.record(row)
         width = max(width, len(row))
         chunk.append(row)
     flush(len(widths) - len(chunk))
-    return widths
+    return layout

@@ -114,7 +114,7 @@ class MCSVFilter(
             self.doc.Sheets.insertNewByName(temporary, 0)
             for name in old_names:
                 self.doc.Sheets.removeByName(name)
-            mapping, widths = {}, {}
+            mapping, layouts = {}, {}
             for index, item in enumerate(config["sheets"]):
                 if self.cancelled:
                     return False
@@ -122,7 +122,7 @@ class MCSVFilter(
                 sheet = self.doc.Sheets.getByName(item["name"])
                 sheet.CodeName = "mcsv_" + core.new_id()
                 key = runtime.code_name(sheet)
-                widths[key] = cells.fill_sheet(
+                layouts[key] = cells.fill_sheet(
                     sheet,
                     () if was_empty else core.iter_sheet(core.csv_path(path, config, item), item),
                     lambda: self.cancelled,
@@ -134,7 +134,7 @@ class MCSVFilter(
             self.doc.unlockControllers()
         core.check_unchanged(path, baseline, None if was_empty else config)
         runtime.sync_properties(self.doc, config)
-        sessions.Session(self.ctx, self.doc, path, config, mapping, baseline, widths)
+        sessions.Session(self.ctx, self.doc, path, config, mapping, baseline, layouts)
         return True
 
     def _settings(self, session, args: dict):
@@ -156,7 +156,7 @@ class MCSVFilter(
     def _collect(self, session, is_copy, delimiter):
         config = core.new_config()
         config["default_delimiter"] = delimiter
-        mapping, widths, rows = {}, {}, []
+        mapping, layouts, rows = {}, {}, []
         sheets = self.doc.Sheets
         for index in range(sheets.Count):
             if self.cancelled:
@@ -167,21 +167,20 @@ class MCSVFilter(
                 sheet.CodeName = "mcsv_" + core.new_id()
                 key = runtime.code_name(sheet)
             known = session.mapping.get(key) if session else None
-            item = core.new_sheet(
-                sheet.Name, runtime.sheet_delimiter(self.doc, sheet, known, delimiter)
-            )
+            item = core.new_sheet(sheet.Name, runtime.sheet_delimiter(self.doc, known, delimiter))
             if not sheet.IsVisible:
                 item["visible"] = False
             if known:
                 item["encoding"] = known["encoding"]
             config["sheets"].append(item)
             mapping[key] = item
-            shape = session.widths.get(key, ()) if session else ()
-            widths[key] = shape
-            rows.append(cells.sheet_rows(sheet, is_copy, shape, lambda: self.cancelled))
+            current = session.layouts.get(key) if session else None
+            layouts[key] = cells.SheetLayout()
+            values = cells.sheet_rows(sheet, is_copy, current, lambda: self.cancelled)
+            rows.append(layouts[key].track(values))
         if not any(item.get("visible", True) for item in config["sheets"]):
             raise core.FormatError("В документе нет видимых листов для экспорта.")
-        return config, mapping, widths, rows
+        return config, mapping, layouts, rows
 
     def _prepare(self, path: str, session, args: dict) -> sessions.PendingSave:
         if session and session.relocation:
@@ -190,7 +189,7 @@ class MCSVFilter(
                 raise core.ConflictError("Документ изменился перед переносом.")
             plan = core.prepare_save(path, source[1], None, source=source)
             return sessions.PendingSave(
-                plan, session.mapping, session.widths, None, False, session.save_event
+                plan, session.mapping, session.layouts, None, False, session.save_event
             )
         is_copy = not session or not core.same_path(session.path, path)
         delimiter = self._settings(session, args)
@@ -200,12 +199,15 @@ class MCSVFilter(
         relocation = target if target != Path(path) else None
         if relocation and relocation.exists():
             raise core.FormatError("В папке набора уже есть файл: " + str(relocation))
-        config, mapping, widths, rows = self._collect(session, is_copy, delimiter)
+        config, mapping, layouts, rows = self._collect(session, is_copy, delimiter)
         expected = session.baseline if not is_copy else None
-        plan = core.prepare_save(path, config, rows, expected=expected)
+        origins = None
+        if not is_copy and session.config["version"] == 2:
+            origins = [session.mapping.get(key) for key in mapping]
+        plan = core.prepare_save(path, config, rows, expected=expected, sheet_origins=origins)
         mapping = dict(zip(mapping, plan.data["sheets"]))
         return sessions.PendingSave(
-            plan, mapping, widths, relocation, is_copy, session.save_event if session else None
+            plan, mapping, layouts, relocation, is_copy, session.save_event if session else None
         )
 
     def save(self, path: str, args: dict) -> bool:
@@ -224,17 +226,20 @@ class MCSVFilter(
             if session is None:
                 session = sessions.Session(self.ctx, self.doc)
             stream = args.get("OutputStream")
-            if stream:
-                plan.check()
-                stream.writeBytes(uno.ByteSequence(plan.raw))
+
+            def write_stream(raw):
+                stream.writeBytes(uno.ByteSequence(raw))
                 stream.flush()
-            else:
-                plan.write_manifest()
+
+            plan.write_manifest(write_stream if stream else None)
             session.pending = operation
             return True
         except Exception:
             if operation:
-                operation.plan.close()
+                if session:
+                    session.discard_save(operation.plan)
+                else:
+                    operation.plan.close()
             raise
         finally:
             if session:

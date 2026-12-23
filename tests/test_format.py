@@ -19,6 +19,18 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(updated["comment"], data["comment"])
         self.assertEqual(updated["sheets"], data["sheets"])
 
+    def test_custom_properties_follow_identity_not_name(self):
+        previous = manifest.new_config()
+        first, second = [dict(manifest.new_sheet(n), note=n) for n in ("A", "B")]
+        previous["sheets"] = [first, second]
+        config = dict(manifest.new_config(), sheets=[manifest.new_sheet(n) for n in ("B", "A")])
+        data = manifest.normalize(config, previous, sheet_origins=[first, None])
+        self.assertEqual(data["sheets"][0]["note"], "A")
+        self.assertNotIn("note", data["sheets"][1])
+        self.assertEqual([item["file"] for item in data["sheets"]], ["B.csv", "A.csv"])
+        with self.assertRaises(FormatError):
+            manifest.normalize(config, previous, sheet_origins=[first])
+
     def test_duplicate_csv_names_after_normalization(self):
         data = manifest.new_config()
         data["sheets"] = [

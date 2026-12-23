@@ -2,6 +2,8 @@
 
 import ast
 import os
+import re
+import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
@@ -60,7 +62,10 @@ def registrations(files):
     version = description.find("{*}version")
     if version is None or not version.get("value"):
         raise ValueError("В description.xml отсутствует версия расширения.")
-    return version.get("value")
+    value = version.get("value")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):
+        raise ValueError("Некорректный номер версии в description.xml.")
+    return value
 
 
 def build(root=ROOT):
@@ -72,9 +77,10 @@ def build(root=ROOT):
     dist = root / "dist"
     dist.mkdir(exist_ok=True)
     out = dist / "csvworkspace-mcsv.oxt"
-    fd, temp = tempfile.mkstemp(dir=dist, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as stream, zipfile.ZipFile(stream, "w") as archive:
+    versioned = out.with_name(f"{out.stem}-{version}.oxt")
+    with tempfile.TemporaryDirectory(dir=dist) as staging:
+        temp = Path(staging) / out.name
+        with zipfile.ZipFile(temp, "w") as archive:
             for name, content in files.items():
                 entry = zipfile.ZipInfo(name)
                 entry.create_system = 3
@@ -83,10 +89,10 @@ def build(root=ROOT):
         with zipfile.ZipFile(temp) as archive:
             if archive.testzip() or archive.namelist() != list(FILES):
                 raise ValueError("Собранный файл OXT не прошёл проверку.")
+        copy = temp.with_name(versioned.name)
+        shutil.copyfile(temp, copy)
+        os.replace(copy, versioned)
         os.replace(temp, out)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
     return version, out
 
 

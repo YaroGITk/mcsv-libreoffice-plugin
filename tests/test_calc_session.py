@@ -40,34 +40,13 @@ def connect(pipe, process):
             time.sleep(0.1)
 
 
-@unittest.skipUnless(SOFFICE, "Укажите MCSV_SOFFICE и запустите тест с Python UNO из LibreOffice.")
-class CalcSessionTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.folder = Path(temporary.name).resolve()
-        profile = "-env:UserInstallation=" + (self.folder / "profile").as_uri()
-        office = Path(SOFFICE)
-        subprocess.run(
-            [office.with_name("unopkg"), "add", profile, PACKAGE], check=True, timeout=90
-        )
-        pipe = "pipe,name=mcsv_" + uuid.uuid4().hex
-        process = subprocess.Popen(
-            [
-                office,
-                profile,
-                "--headless",
-                "--norestore",
-                "--nodefault",
-                "--accept=" + pipe + ";urp;StarOffice.ComponentContext",
-            ]
-        )
-        self.addCleanup(process.wait, timeout=15)
-        self.addCleanup(process.terminate)
-        self.desktop = connect(pipe, process)
-        self.addCleanup(self.desktop.terminate)
+class SessionCases:
+    def configure(self):
         self.hidden = (property_value("Hidden", True),)
         self.options = self.hidden + (property_value("FilterName", "MCSV Workspace"),)
+
+    def wait_for_events(self):
+        time.sleep(0.1)
 
     def new_book(self, value):
         doc = self.desktop.loadComponentFromURL("private:factory/scalc", "_blank", 0, self.hidden)
@@ -310,7 +289,7 @@ class CalcSessionTests(unittest.TestCase):
         for _ in range(100):
             if moved.is_file() and not target.exists():
                 break
-            time.sleep(0.1)
+            self.wait_for_events()
         self.assert_export(moved, public_rows, ["HiddenTab"])
         self.assertFalse(target.exists())
         self.assertFalse((self.folder / ".mcsv").exists())
@@ -334,37 +313,22 @@ class CalcSessionTests(unittest.TestCase):
         doc.close(True)
 
     def test_open_and_edit_only_the_changed_csv(self):
-        folder = self.folder / "book"
-        root = folder / ".mcsv" / "book.mcsv"
-        root.mkdir(parents=True)
-        path = folder / "book.mcsv"
-        entries = [
-            dict(name=name, file=name + ".csv", delimiter=";", encoding="utf-8")
-            for name in ("First", "Second")
-        ]
-        data = dict(
-            format="mcsv",
-            version=2,
-            default_delimiter=";",
-            sheets=entries,
-            data_directory=path.name,
+        path, root = self.make_workspace(
+            "book",
+            {"First": b"original;001\r\n", "Second": b'"unchanged";"001"\n'},
             saved_at="2025-12-01",
         )
-        path.write_bytes(json.dumps(data).encode("utf-8"))
-        (root / "First.csv").write_bytes(b"original;001\r\n")
-        (root / "Second.csv").write_bytes(b'"unchanged";"001"\n')
 
         def contents():
             return {
                 p: p.read_bytes()
-                for p in folder.rglob("*")
+                for p in path.parent.rglob("*")
                 if p.is_file() and not p.name.startswith(".~lock")
             }
 
         expected = contents()
         for value in (None, "first edit", "second edit"):
-            doc = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
-            self.assertIsNotNone(doc)
+            doc = self.open_workspace(path)
             self.assertEqual(contents(), expected)
             if value:
                 doc.Sheets.getByIndex(0).getCellByPosition(0, 0).String = value
@@ -373,6 +337,102 @@ class CalcSessionTests(unittest.TestCase):
             doc.close(True)
             self.assertEqual(contents(), expected)
             self.assertEqual(set(root.parent.iterdir()), {root})
+
+    def make_workspace(self, name, files, **metadata):
+        folder = self.folder / name
+        path = folder / (name + ".mcsv")
+        root = folder / ".mcsv" / path.name
+        root.mkdir(parents=True)
+        entries = []
+        for label, raw in files.items():
+            entry = dict(name=label, file=label + ".csv", delimiter=";", encoding="utf-8")
+            entries.append(entry)
+            (root / entry["file"]).write_bytes(raw)
+        data = dict(
+            format="mcsv",
+            version=2,
+            default_delimiter=";",
+            sheets=entries,
+            data_directory=path.name,
+            **metadata,
+        )
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path, root
+
+    def open_workspace(self, path):
+        doc = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
+        self.assertIsNotNone(doc)
+        return doc
+
+    def test_embedded_newlines_in_hidden_and_edited_sheets(self):
+        raw = b'"a\r\nb";"c\rd";"e\nf";"old"\n'
+        path, root = self.make_workspace("lines", {"First": raw, "Hidden": raw})
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["sheets"][1]["visible"] = False
+        path.write_text(json.dumps(data), encoding="utf-8")
+        doc = self.open_workspace(path)
+        try:
+            sheet = doc.Sheets.getByIndex(0)
+            sheet.getCellByPosition(3, 0).String = "new"
+            doc.store()
+            self.assertEqual((root / "Hidden.csv").read_bytes(), raw)
+            self.assertEqual((root / "First.csv").read_bytes(), b'"a\r\nb";"c\rd";"e\nf";new\r\n')
+            sheet.getCellByPosition(0, 0).String = "a\nedited"
+            doc.store()
+            self.assertEqual(
+                (root / "First.csv").read_bytes(), b'"a\nedited";"c\rd";"e\nf";new\r\n'
+            )
+        finally:
+            doc.close(True)
+
+    def test_row_width_updates_only_on_successful_in_place_save(self):
+        path, root = self.make_workspace("width", {"A": b"id;number\r\n11\r\n"})
+        doc = self.open_workspace(path)
+        try:
+            sheet = doc.Sheets.getByIndex(0)
+            sheet.getCellByPosition(1, 1).String = "3"
+            sheet.getCellByPosition(2, 1).String = "4"
+            doc.store()
+            sheet.getCellByPosition(2, 1).String = ""
+            doc.store()
+            self.assertEqual((root / "A.csv").read_bytes(), b"id;number\r\n11;3;\r\n")
+            sheet.getCellByPosition(3, 1).String = "copy"
+            doc.storeToURL((self.folder / "copy.mcsv").as_uri(), self.options)
+            sheet.getCellByPosition(3, 1).String = ""
+            doc.store()
+            self.assertEqual((root / "A.csv").read_bytes(), b"id;number\r\n11;3;\r\n")
+        finally:
+            doc.close(True)
+
+    def test_metadata_follows_sheet_identity_after_rename_and_reuse(self):
+        path, root = self.make_workspace("meta", {"A": b"a\n", "B": b"b\n"})
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for item in data["sheets"]:
+            item["custom"] = {"original": item["name"]}
+        path.write_text(json.dumps(data), encoding="utf-8")
+        doc = self.open_workspace(path)
+        try:
+            doc.Sheets.getByName("A").Name = "Temp"
+            doc.Sheets.getByName("B").Name = "A"
+            doc.Sheets.getByName("Temp").Name = "B"
+            doc.store()
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual([s["custom"]["original"] for s in saved["sheets"]], ["A", "B"])
+            self.assertEqual((root / "B.csv").read_bytes(), b"a\r\n")
+            self.assertEqual((root / "A.csv").read_bytes(), b"b\r\n")
+            doc.Sheets.getByName("B").Name = "Renamed"
+            doc.store()
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["sheets"][0]["custom"], {"original": "A"})
+            doc.Sheets.removeByName("A")
+            doc.Sheets.insertNewByName("A", 1)
+            doc.Sheets.getByName("A").getCellByPosition(0, 0).String = "fresh"
+            doc.store()
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("custom", saved["sheets"][1])
+            self.assertEqual((root / "A.csv").read_bytes(), b"fresh\r\n")
+        finally:
+            doc.close(True)
 
     def test_old_cp1251_and_ragged_rows_survive_in_place_save(self):
         uid, sid = uuid.uuid4().hex, uuid.uuid4().hex
@@ -406,3 +466,32 @@ class CalcSessionTests(unittest.TestCase):
         reopened = self.desktop.loadComponentFromURL(path.as_uri(), "_blank", 0, self.hidden)
         self.assertEqual(reopened.Sheets.getByName("Оценки").getCellByPosition(0, 0).String, "Пётр")
         reopened.close(True)
+
+
+@unittest.skipUnless(SOFFICE, "Укажите MCSV_SOFFICE и запустите тест с Python UNO из LibreOffice.")
+class CalcSessionTests(SessionCases, unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name).resolve()
+        profile = "-env:UserInstallation=" + (self.folder / "profile").as_uri()
+        office = Path(SOFFICE)
+        subprocess.run(
+            [office.with_name("unopkg"), "add", profile, PACKAGE], check=True, timeout=90
+        )
+        pipe = "pipe,name=mcsv_" + uuid.uuid4().hex
+        process = subprocess.Popen(
+            [
+                office,
+                profile,
+                "--headless",
+                "--norestore",
+                "--nodefault",
+                "--accept=" + pipe + ";urp;StarOffice.ComponentContext",
+            ]
+        )
+        self.addCleanup(process.wait, timeout=15)
+        self.addCleanup(process.terminate)
+        self.desktop = connect(pipe, process)
+        self.addCleanup(self.desktop.terminate)
+        self.configure()

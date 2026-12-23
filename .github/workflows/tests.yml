@@ -22,9 +22,11 @@ jobs:
         with:
           python-version: '3.12'
       - run: python build.py
-      - run: python -m pip install coverage
+      - run: python -m pip install coverage ruff==0.14.10
+      - run: ruff check .
+      - run: ruff format --check .
       - run: python -m coverage run --branch --source=python,python/pythonpath/mcsv -m unittest discover -s tests -v
-      - run: python -m coverage report -m
+      - run: python -m coverage report -m --fail-under=84
 
   calc:
     runs-on: ubuntu-24.04
@@ -42,6 +44,29 @@ jobs:
           MCSV_SOFFICE: /usr/lib/libreoffice/program/soffice
           SAL_USE_VCLPLUGIN: svp
         run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Test write failures inside Calc
+        env:
+          SAL_USE_VCLPLUGIN: svp
+        run: /usr/bin/python3 tests/run_calc.py /usr/lib/libreoffice/program/soffice
       - name: Show Calc diagnostics on failure
         if: failure()
         run: tail -n 120 "${TMPDIR:-/tmp}/mcsv-$(id -u).log" || true
+
+  calc-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Calc
+        run: |
+          if (!(Test-Path "$env:ProgramFiles\LibreOffice\program\soffice.com")) {
+            choco install libreoffice-fresh -y --no-progress
+          }
+      - run: python build.py
+      - name: Test installed extension
+        run: python tests/run_calc.py "$env:ProgramFiles\LibreOffice\program\soffice.com"

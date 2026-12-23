@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -19,9 +20,13 @@ from .format import decode, validate, validate_directory
 _CSV_LIMIT_LOCK = threading.Lock()
 
 
-def atomic_write(path, raw, *, before_replace=None) -> None:
+@contextmanager
+def staged_write(path, raw, *, before_replace=None, directory=None):
+    """Готовит файл и возвращает функцию для его замены после проверки остальных файлов."""
     path = Path(path)
-    fd, tmp = tempfile.mkstemp(prefix=".mcsv-write-", suffix=".tmp", dir=str(path.parent))
+    fd, tmp = tempfile.mkstemp(
+        prefix=".mcsv-write-", suffix=".tmp", dir=str(directory or path.parent)
+    )
     try:
         with os.fdopen(fd, "wb") as f:
             if isinstance(raw, bytes):
@@ -30,12 +35,23 @@ def atomic_write(path, raw, *, before_replace=None) -> None:
                 shutil.copyfileobj(raw, f)
             f.flush()
             os.fsync(f.fileno())
-        if before_replace:
-            before_replace(path)
-        os.replace(tmp, path)
+
+        def publish():
+            nonlocal tmp
+            if before_replace:
+                before_replace(path)
+            os.replace(tmp, path)
+            tmp = None
+
+        yield publish
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        if tmp is not None:
+            Path(tmp).unlink(missing_ok=True)
+
+
+def atomic_write(path, raw, *, before_replace=None):
+    with staged_write(path, raw, before_replace=before_replace) as publish:
+        publish()
 
 
 def hide_data_directory(path: Path) -> None:
@@ -111,6 +127,8 @@ def directory_digests(root, entries):
                 raise ConflictError(
                     "В каталоге данных есть вложенная папка или ссылка: " + file.name
                 )
+            if file.name == ".DS_Store":
+                continue
             if file.name not in known:
                 result["extra:" + file.name] = True
     for name in known:

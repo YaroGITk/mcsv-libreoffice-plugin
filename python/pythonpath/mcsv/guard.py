@@ -77,6 +77,11 @@ def check_unchanged(path, expected, data=None):
         actual = fingerprint(path, data)
     except (OSError, FormatError) as exc:
         raise ConflictError("Не удалось проверить файлы набора. " + error_message(exc)) from exc
+    check_fingerprints(expected, actual)
+    return actual
+
+
+def check_fingerprints(expected, actual):
     changed = [key for key in set(expected) | set(actual) if expected.get(key) != actual.get(key)]
     if changed:
         labels = [
@@ -88,7 +93,6 @@ def check_unchanged(path, expected, data=None):
             + ", ".join(labels[:8])
             + ". Сохранение отменено. Сохраните свои правки под новым именем через «Сохранить как…», затем переоткройте исходный набор."
         )
-    return actual
 
 
 def check_data_aliases(path, root):

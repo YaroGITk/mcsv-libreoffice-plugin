@@ -1,4 +1,4 @@
-"""Подготовка изменений и запись CSV после подтверждения от Calc."""
+"""Подготовка CSV, запись конфигурации и удаление устаревших файлов."""
 
 import codecs
 import csv
@@ -6,23 +6,26 @@ import hashlib
 import os
 import shutil
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import validation
 from .errors import ConflictError, FormatError
 from .format import decode, encode, filename_key, normalize, validate
-from .guard import check_data_aliases, check_unchanged, lock_for, verify_file
+from .guard import check_data_aliases, check_fingerprints, check_unchanged, lock_for, verify_file
 from .storage import (
     atomic_write,
     check_legacy_state,
     cleanup_legacy,
     csv_path,
     data_root,
+    directory_digests,
     fingerprint_from_bytes,
     hide_data_directory,
     iter_sheet,
     manifest_bytes,
     same_path,
+    staged_write,
     stream_digest,
 )
 
@@ -62,7 +65,7 @@ def _write_csv(stream, item, rows, original=None):
 
 
 class PreparedSave:
-    """До подтверждения от Calc новые данные хранятся во временных потоках."""
+    """Все CSV должны быть записаны до успешного возврата из фильтра."""
 
     def __init__(self, path, previous, baseline, data, lease):
         self.path, self.previous, self.baseline = path, previous, baseline
@@ -71,6 +74,10 @@ class PreparedSave:
         self.files = {}
         self.raw = None
         self.saved_baseline = {}
+        self.written = set()
+        self.published = False
+        self.confirmed = False
+        self.created_root = False
 
     def add_sheet(self, item: dict, rows, source, prior=None) -> None:
         stream = tempfile.SpooledTemporaryFile(max_size=256 * 1024, mode="w+b")
@@ -109,14 +116,83 @@ class PreparedSave:
         check_legacy_state(self.root)
         check_unchanged(self.path, self.baseline, self.previous)
 
-    def write_manifest(self) -> None:
+    def _check_csv(self, path):
+        data_root(self.path, self.data)
+        verify_file(path, self.baseline.get("csv:" + path.name))
+
+    def _verify_csv(self):
+        root = data_root(self.path, self.data)
+        entries = self.data["sheets"]
+        expected = self.saved_baseline.copy()
+        if self.previous and self.previous["version"] == 2:
+            # До подтверждения на месте должны быть и прежние CSV удалённых листов.
+            entries = entries + self.previous["sheets"]
+            expected = self.baseline | expected
+        del expected["manifest"]
+        check_fingerprints(expected, directory_digests(root, entries))
+
+    def write_manifest(self, write_stream=None) -> None:
+        """Calc публикует свой временный поток только после успеха фильтра."""
         self.check()
-        if self.saved_baseline["manifest"] != self.baseline["manifest"]:
-            atomic_write(
-                self.path,
-                self.raw,
-                before_replace=lambda path: verify_file(path, self.baseline["manifest"]),
-            )
+        if self.published:
+            raise ConflictError("Данные уже записаны.")
+        if not self.root.exists():
+            self.root.mkdir()
+            self.created_root = True
+        with ExitStack() as staging:
+            writes = {
+                name: staging.enter_context(
+                    staged_write(
+                        self.root / name,
+                        stream,
+                        before_replace=self._check_csv,
+                        directory=self.root.parent,
+                    )
+                )
+                for name, stream in self.files.items()
+            }
+            manifest = None
+            if (
+                write_stream is None
+                and self.saved_baseline["manifest"] != self.baseline["manifest"]
+            ):
+                manifest = staging.enter_context(
+                    staged_write(
+                        self.path,
+                        self.raw,
+                        before_replace=lambda path: verify_file(path, self.baseline["manifest"]),
+                    )
+                )
+            if write_stream is not None:
+                write_stream(self.raw)
+            self.check()
+            check_data_aliases(self.path, self.root)
+            # Сначала новые имена. Если их создать нельзя, прежние CSV останутся целы.
+            for name in sorted(writes, key=lambda n: "csv:" + n in self.baseline):
+                writes[name]()
+                self.written.add(name)
+            self._verify_csv()
+            if manifest:
+                manifest()
+            self.published = True
+
+    def _discard_unreferenced(self):
+        """Удаляем только новые файлы незавершённого экспорта, пока старый JSON не менялся."""
+        try:
+            verify_file(self.path, self.baseline["manifest"])
+            data_root(self.path, self.data)
+            check_data_aliases(self.path, self.root)
+            for name in self.written:
+                key = "csv:" + name
+                if key not in self.baseline:
+                    path = self.root / name
+                    verify_file(path, self.saved_baseline[key])
+                    path.unlink()
+            if self.created_root:
+                self.root.rmdir()
+        except (OSError, FormatError):
+            # При внешнем изменении файлы больше нельзя считать принадлежащими этой записи.
+            return
 
     def close(self) -> None:
         if self.lease is not None:
@@ -124,31 +200,11 @@ class PreparedSave:
                 for stream in self.files.values():
                     stream.close()
                 self.files.clear()
+                if not self.confirmed and (self.written or self.created_root):
+                    self._discard_unreferenced()
             finally:
                 self.lease.release()
                 self.lease = None
-
-    def _check_csv(self, path):
-        verify_file(path, self.baseline.get("csv:" + path.name))
-
-    def _check_before_commit(self) -> None:
-        check_legacy_state(self.root)
-        verify_file(self.path, self.saved_baseline["manifest"])
-        data_root(self.path, self.data)  # За время записи могли появиться ссылки.
-        # Конфигурация уже записана, сравниваем только исходные CSV.
-        current = fingerprint_from_bytes(self.path, self.previous, None)
-        if current != dict(self.baseline, manifest=None):
-            raise ConflictError("CSV изменились. Проверьте набор перед повторной записью.")
-        check_data_aliases(self.path, self.root)
-
-    def _write_and_verify(self) -> None:
-        self.root.mkdir(exist_ok=True)
-        for name, stream in self.files.items():
-            atomic_write(self.root / name, stream, before_replace=self._check_csv)
-        for item in self.data["sheets"]:
-            name = item["file"]
-            verify_file(self.root / name, self.saved_baseline["csv:" + name])
-        verify_file(self.path, self.saved_baseline["manifest"])
 
     def _finalize_bundle(self) -> None:
         keep = {item["file"] for item in self.data["sheets"]}
@@ -163,8 +219,13 @@ class PreparedSave:
         if self.lease is None:
             return
         try:
-            self._check_before_commit()
-            self._write_and_verify()
+            if not self.published:
+                raise ConflictError("Запись CSV не была завершена.")
+            check_legacy_state(self.root)
+            verify_file(self.path, self.saved_baseline["manifest"])
+            self._verify_csv()
+            check_data_aliases(self.path, self.root)
+            self.confirmed = True
             self._finalize_bundle()
         finally:
             self.close()
@@ -183,12 +244,13 @@ def _save_target(path, root, expected):
     if data_root(path, previous or {}) != root:
         raise ConflictError("Каталог данных изменён во время начала сохранения.")
     baseline = fingerprint_from_bytes(path, previous, raw)
-    if expected is not None and baseline != expected:
-        raise ConflictError("Набор изменён извне. Сохраните изменения под новым именем.")
-    if any(
-        k.startswith("extra:") or (k.startswith("csv:") and v is None) for k, v in baseline.items()
-    ):
-        raise ConflictError("Проверьте отсутствующие или посторонние CSV в папке набора.")
+    for key, digest in baseline.items():
+        if key.startswith("extra:"):
+            raise ConflictError("Посторонний файл в папке набора: " + key[6:])
+        if key.startswith("csv:") and digest is None:
+            raise ConflictError("В папке набора отсутствует CSV: " + key[4:])
+    if expected is not None:
+        check_fingerprints(expected, baseline)
     check_data_aliases(path, root)
     hide_data_directory(root.parent)
     if root.exists() and (not root.is_dir() or not os.access(root, os.W_OK)):
@@ -196,7 +258,9 @@ def _save_target(path, root, expected):
     return raw, previous, baseline
 
 
-def prepare_save(path, config: dict, rows_by_sheet, expected=None, *, source=None) -> PreparedSave:
+def prepare_save(
+    path, config: dict, rows_by_sheet, expected=None, *, source=None, sheet_origins=None
+) -> PreparedSave:
     path = Path(path).absolute()
     if path.is_symlink():
         raise ConflictError("Выберите сам файл набора вместо ссылки.")
@@ -208,7 +272,7 @@ def prepare_save(path, config: dict, rows_by_sheet, expected=None, *, source=Non
         raw, previous, baseline = _save_target(path, root, expected)
         # При экспорте не переносим метаданные чужой книги из файла назначения.
         origin = previous if expected is not None or config == previous else None
-        data = normalize(config, source[1] if source else origin)
+        data = normalize(config, source[1] if source else origin, sheet_origins=sheet_origins)
         data["data_directory"] = root.name
         validate(data)
         if not source and len(data["sheets"]) != len(rows_by_sheet):

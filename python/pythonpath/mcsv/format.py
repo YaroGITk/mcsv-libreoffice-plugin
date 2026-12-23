@@ -42,7 +42,7 @@ def filename(name: str) -> str:
     return value + ".csv"
 
 
-def normalize(config: dict, previous=None) -> dict:
+def normalize(config: dict, previous=None, *, sheet_origins=None) -> dict:
     existing = previous if previous and previous["version"] == 2 else {}
     known = {filename_key(item["name"]): item for item in existing.get("sheets", [])}
     reserved = {filename_key(item["file"]) for item in known.values()}
@@ -51,9 +51,13 @@ def normalize(config: dict, previous=None) -> dict:
     if "data_directory" in config:
         result["data_directory"] = config["data_directory"]
     used = set()
-    for old in config["sheets"]:
+    if sheet_origins is not None and len(sheet_origins) != len(config["sheets"]):
+        raise FormatError("Изменился список листов перед записью.")
+    for index, old in enumerate(config["sheets"]):
         prior = known.get(filename_key(old["name"]))
-        entry = dict(prior or {})
+        # Имя определяет путь CSV, а свойства следуют за самим листом Calc.
+        metadata = prior if sheet_origins is None else sheet_origins[index]
+        entry = dict(metadata or {})
         entry.update(new_sheet(old["name"], old["delimiter"]))
         if entry.get("visible") is False:
             entry.pop("visible")
@@ -61,26 +65,28 @@ def normalize(config: dict, previous=None) -> dict:
         if "visible" in old:
             entry["visible"] = old["visible"]
         base = prior["file"] if prior else entry["file"]
-        candidate, index = base, 2
+        candidate, suffix = base, 2
         while filename_key(candidate) in used or (
             not prior and filename_key(candidate) in reserved
         ):
-            candidate = base[:-4] + "-" + str(index) + ".csv"
-            index += 1
+            candidate = base[:-4] + "-" + str(suffix) + ".csv"
+            suffix += 1
         entry["file"] = candidate
         used.add(filename_key(candidate))
         result["sheets"].append(entry)
     return result
 
 
+def _local_name(value):
+    return (
+        isinstance(value, str)
+        and value == Path(value).name
+        and not any(c in value for c in "/\\:\x00")
+    )
+
+
 def _csv_name(file):
-    if (
-        not isinstance(file, str)
-        or file != Path(file).name
-        or any(c in file for c in "/\\:\x00")
-        or not file.endswith(".csv")
-        or file in (".csv", "..csv")
-    ):
+    if not _local_name(file) or not file.endswith(".csv") or file in (".csv", "..csv"):
         raise FormatError("В конфигурации допустимы только имена CSV, без путей.")
     return filename_key(file)
 
@@ -143,12 +149,6 @@ def default_delimiter(config: dict) -> str:
 
 
 def validate_directory(value):
-    if (
-        not isinstance(value, str)
-        or value != Path(value).name
-        or any(c in value for c in "/\\:\x00")
-        or value in (".", "..")
-        or not value.lower().endswith(".mcsv")
-    ):
+    if not _local_name(value) or not value.lower().endswith(".mcsv"):
         raise FormatError("Некорректное имя каталога данных.")
     return value

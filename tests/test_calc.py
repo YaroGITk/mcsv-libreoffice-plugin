@@ -46,61 +46,58 @@ class CalcTests(unittest.TestCase):
                 [office.with_name("unopkg"), "add", profile, package], check=True, timeout=90
             )
 
-            def convert(source, output, file_format, target):
-                subprocess.run(
-                    [
-                        office,
-                        profile,
-                        "--headless",
-                        "--convert-to",
-                        file_format,
-                        "--outdir",
-                        output,
-                        source,
-                    ],
-                    check=True,
-                    timeout=90,
-                )
-                self.assertTrue(target.is_file(), target)
+            self.check_round_trip(folder, office, profile)
 
-            names = [f"Sheet{index}" for index in range(1, 9)]
-            visible = ["Sheet2", "Sheet5", "Sheet8"]
-            hidden = set(names) - set(visible)
-            source = folder / "book.ods"
-            neighbor = folder / "neighbor.ods"
-            for target, tab_names, hidden_names in (
-                (source, names, hidden),
-                (neighbor, ["Other"], set()),
-            ):
-                fixture = target.with_suffix(".fods")
-                write_spreadsheet(fixture, tab_names, hidden_names)
-                convert(fixture, folder, "ods", target)
-            before = neighbor.read_bytes()
-            bundle = folder / "book"
-            bundle.mkdir()
-            manifest = bundle / "book.mcsv"
-            convert(source, bundle, "mcsv:MCSV Workspace", manifest)
-            entries = json.loads(manifest.read_text(encoding="utf-8"))["sheets"]
-            self.assertEqual([entry["name"] for entry in entries], names)
-            self.assertEqual([e["name"] for e in entries if e.get("visible", True)], visible)
-            csv_root = bundle / ".mcsv" / manifest.name
-            self.assertEqual(
-                set(csv_root.iterdir()), {csv_root / (name + ".csv") for name in names}
-            )
-            for entry in entries:
-                csv_path = bundle / ".mcsv" / manifest.name / entry["file"]
-                self.assertEqual(csv_path.read_text(encoding="utf-8").strip(), entry["name"])
-            workbook = folder / "book.xlsx"
-            convert(manifest, folder, "xlsx:Calc MS Excel 2007 XML", workbook)
-            with zipfile.ZipFile(workbook) as archive:
-                sheets = ET.fromstring(archive.read("xl/workbook.xml")).findall(".//{*}sheet")
-            self.assertEqual([sheet.get("name") for sheet in sheets], names)
-            self.assertEqual(
+    def check_round_trip(self, folder, office, profile):
+        def convert(source, output, file_format, target):
+            subprocess.run(
                 [
-                    sheet.get("name")
-                    for sheet in sheets
-                    if sheet.get("state", "visible") == "visible"
+                    office,
+                    profile,
+                    "--headless",
+                    "--convert-to",
+                    file_format,
+                    "--outdir",
+                    output,
+                    source,
                 ],
-                visible,
+                check=True,
+                timeout=90,
             )
-            self.assertEqual(neighbor.read_bytes(), before)
+            self.assertTrue(target.is_file(), target)
+
+        names = [f"Sheet{index}" for index in range(1, 9)]
+        visible = ["Sheet2", "Sheet5", "Sheet8"]
+        hidden = set(names) - set(visible)
+        source = folder / "book.ods"
+        neighbor = folder / "neighbor.ods"
+        for target, tab_names, hidden_names in (
+            (source, names, hidden),
+            (neighbor, ["Other"], set()),
+        ):
+            fixture = target.with_suffix(".fods")
+            write_spreadsheet(fixture, tab_names, hidden_names)
+            convert(fixture, folder, "ods", target)
+        before = neighbor.read_bytes()
+        bundle = folder / "book"
+        bundle.mkdir()
+        manifest = bundle / "book.mcsv"
+        convert(source, bundle, "mcsv:MCSV Workspace", manifest)
+        entries = json.loads(manifest.read_text(encoding="utf-8"))["sheets"]
+        self.assertEqual([entry["name"] for entry in entries], names)
+        self.assertEqual([e["name"] for e in entries if e.get("visible", True)], visible)
+        csv_root = bundle / ".mcsv" / manifest.name
+        self.assertEqual(set(csv_root.iterdir()), {csv_root / (name + ".csv") for name in names})
+        for entry in entries:
+            csv_path = bundle / ".mcsv" / manifest.name / entry["file"]
+            self.assertEqual(csv_path.read_text(encoding="utf-8").strip(), entry["name"])
+        workbook = folder / "book.xlsx"
+        convert(manifest, folder, "xlsx:Calc MS Excel 2007 XML", workbook)
+        with zipfile.ZipFile(workbook) as archive:
+            sheets = ET.fromstring(archive.read("xl/workbook.xml")).findall(".//{*}sheet")
+        self.assertEqual([sheet.get("name") for sheet in sheets], names)
+        self.assertEqual(
+            [sheet.get("name") for sheet in sheets if sheet.get("state", "visible") == "visible"],
+            visible,
+        )
+        self.assertEqual(neighbor.read_bytes(), before)

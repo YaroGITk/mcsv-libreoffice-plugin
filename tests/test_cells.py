@@ -98,10 +98,27 @@ class CellTests(unittest.TestCase):
     def test_mixed_empty_csv_shape(self):
         rows = [["id", "price", ""], ["001"], ["", "", ""], [], [""]]
         s = Sheet({(0, 0): "id", (1, 0): "price", (0, 1): "001"}, [area(0, 0, 2, 4)])
-        widths = cells.fill_sheet(s, rows)
-        self.assertEqual(list(cells.sheet_rows(s, False, widths)), rows)
+        layout = cells.fill_sheet(s, rows)
+        self.assertEqual(list(cells.sheet_rows(s, False, layout)), rows)
         s.values[2, 1] = "new"
-        self.assertEqual(list(cells.sheet_rows(s, True, widths))[1], ["001", "", "new"])
+        self.assertEqual(list(cells.sheet_rows(s, True, layout))[1], ["001", "", "new"])
+
+    def test_mixed_embedded_line_endings_follow_unchanged_fields_only(self):
+        rows = [["A\rB\r\nC\nD", "2"], ["\r\n", "a\rb"]]
+        values = {
+            (c, r): v.replace("\r\n", "\n").replace("\r", "\n")
+            for r, row in enumerate(rows)
+            for c, v in enumerate(row)
+        }
+        sheet = Sheet(values, [area(0, 0, 1, 1)])
+        layout = cells.fill_sheet(sheet, rows)
+        self.assertEqual(list(cells.sheet_rows(sheet, False, layout)), rows)
+        sheet.values[0, 0] = "A\nB\nC\nedited"
+        self.assertEqual(
+            list(cells.sheet_rows(sheet, False, layout)), [["A\nB\nC\nedited", "2"], rows[1]]
+        )
+        sheet.visible = [area(1, 0, 1, 1)]
+        self.assertEqual(list(cells.sheet_rows(sheet, True, layout)), [["2"], ["a\rb"]])
 
     def test_cancel_import_and_export(self):
         s = Sheet({(0, 0): "A"}, [area(0, 0, 0, 0)])
