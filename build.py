@@ -4,6 +4,7 @@ import ast
 import os
 import re
 import shutil
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
@@ -118,4 +119,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # В перенаправленном выводе Windows может выбрать кодировку без кириллицы.
+    if not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8")
     main()

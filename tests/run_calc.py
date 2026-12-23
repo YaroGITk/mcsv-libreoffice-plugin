@@ -1,4 +1,4 @@
-"""Проверка установленного OXT внутри Calc без внешнего Python UNO и unopkg."""
+"""Проверка установленного OXT внутри Calc без внешнего Python UNO."""
 
 import argparse
 import errno
@@ -206,6 +206,13 @@ def main():
         option = "-env:UserInstallation=" + profile.as_uri()
         macro = "vnd.sun.star.script:mcsv_tests.py$run_in_calc?language=Python&location=user"
         for phase in ("install", "verify"):
+            if phase == "install" and sys.platform.startswith("linux"):
+                # В системном PyUNO Ubuntu чтение диалога установки вызывает SystemError.
+                package = tests.parent / "dist/csvworkspace-mcsv.oxt"
+                subprocess.run(
+                    [office.with_name("unopkg"), "add", option, package], check=True, timeout=90
+                )
+                continue
             result = folder / (phase + ".txt")
             subprocess.run(
                 [office, option, "--headless", "--norestore", macro],

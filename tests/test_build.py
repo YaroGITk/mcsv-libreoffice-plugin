@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,19 @@ assert "uno" not in sys.modules
         subprocess.run(
             [sys.executable, "-I", "-c", check, str(out)], cwd=self.root, check=True, timeout=30
         )
+
+    def test_build_reports_success_in_redirected_windows_console(self):
+        script = self.root / "build.py"
+        shutil.copyfile(build.ROOT / "build.py", script)
+        result = subprocess.run(
+            [sys.executable, "-B", str(script)],
+            env=dict(os.environ, PYTHONIOENCODING="cp1252"),
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Собрано расширение", result.stdout.decode("utf-8"))
+        self.assertTrue((self.root / "dist/csvworkspace-mcsv.oxt").is_file())
 
     def test_build_errors_are_in_russian(self):
         with patch.object(build, "build", side_effect=PermissionError("Access denied")):
