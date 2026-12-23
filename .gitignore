@@ -46,8 +46,6 @@ Thumbs.db
 ._*
 __MACOSX/
 
-# Готовые сборки и журналы
-dist/
+# Готовые сборки
 examples/
 *.oxt
-*.log

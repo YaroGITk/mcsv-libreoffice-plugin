@@ -1,0 +1,4 @@
+# Одинаковые исходники OXT и формат Python при сборке на Windows, macOS и Linux.
+*.py text eol=lf
+*.xml text eol=lf
+*.xcu text eol=lf

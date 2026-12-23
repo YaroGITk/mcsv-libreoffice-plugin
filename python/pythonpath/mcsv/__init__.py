@@ -1,1 +1,1 @@
-"""MCSV workspace format and LibreOffice integration."""
+"""Формат MCSV и интеграция с LibreOffice Calc."""

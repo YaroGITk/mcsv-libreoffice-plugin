@@ -2,7 +2,8 @@ import uno
 import unohelper
 from com.sun.star.awt import XTopWindowListener
 
-from . import core
+from .errors import FormatError
+from .format import delimiter_value
 
 
 def service(ctx, name):
@@ -101,9 +102,9 @@ def workspace_settings(ctx, delimiter=";", parent=None):
         28,
         250,
         16,
-        StringItemList=(";", ",", "TAB", "|"),
+        StringItemList=(";", ",", "Табуляция", "|"),
         Dropdown=True,
-        Text="TAB" if delimiter == "\t" else delimiter,
+        Text="Табуляция" if delimiter == "\t" else delimiter,
         Tabstop=True,
         TabIndex=0,
     )
@@ -116,10 +117,9 @@ def workspace_settings(ctx, delimiter=";", parent=None):
         250,
         58,
         Label=(
-            "В CSV попадут только видимые листы, строки и столбцы. "
-            "Строки, скрытые фильтром, будут пропущены.\n"
-            "Вместо формул сохранятся показанные значения.\n"
-            "Настройки можно изменить через «Файл → Свойства → Пользовательские свойства»."
+            "Скрытые листы тоже сохранятся. Их CSV можно прочитать и добавить в Git.\n"
+            "На каждом листе сохранятся только видимые строки и столбцы. "
+            "Вместо формул сохранятся показанные значения."
         ),
         MultiLine=True,
     )
@@ -151,10 +151,8 @@ def workspace_settings(ctx, delimiter=";", parent=None):
         while dialog.execute() == 1:
             try:
                 value = dialog.getControl("delimiter").getText()
-                return core.validate_delimiter(
-                    "\t" if value in ("TAB", "\\t") else value
-                )
-            except core.FormatError as exc:
+                return "\t" if value == "Табуляция" else delimiter_value(value)
+            except FormatError as exc:
                 message(ctx, exc, dialog.getPeer())
         return None
     finally:
